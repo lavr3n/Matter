@@ -1,27 +1,28 @@
 # Matter
 
-[Скачать Matter-Launcher.exe для Windows](https://github.com/lavr3n/Matter/releases/latest/download/Matter-Launcher.exe) · [Сайт](https://matter-rust.pages.dev)
+[Download Matter for Windows](https://github.com/lavr3n/Matter/releases/latest/download/Matter-Launcher.exe) · [Website](https://matter-rust.pages.dev)
 
-Неофициальный клиент на Rust с симуляцией воды, лавы и слизи на GPU. В главном окне есть выбор мира и консоль. Профили «Макс FPS», «Баланс» и «Красота» находятся в настройках скорости.
+A Rust launcher and unofficial client with GPU simulation for water, lava and slime.
 
-![Вода](screens/water.webp)
+![Water](screens/water.webp)
 
-| Лава | Слизь |
+| Lava | Slime |
 | --- | --- |
-| ![Лава](screens/lava.webp) | ![Слизь](screens/slime.webp) |
+| ![Lava](screens/lava.webp) | ![Slime](screens/slime.webp) |
 
-## Запуск
+## Getting started
 
-1. Запусти свою Minecraft Java Edition 26.4.1 хотя бы один раз из официального лаунчера.
-2. Сохрани EXE в папку с правом записи и открой его. При первом запуске Matter распакует клиент и импортирует ресурсы из локальной копии игры. Для нестандартного пути укажи HORIZON_MINECRAFT_DIR.
-3. Выбери мир и нажми «Играть». Для отдельной папки данных задай абсолютный путь в MATTER_HOME.
+1. Run your copy of Minecraft Java Edition 26.4.1 once using the official launcher.
+2. Save Matter-Launcher.exe to a writable folder and open it. The client extracts and imports your local game resources. For a custom installation set HORIZON_MINECRAFT_DIR.
+3. Select a world and click Play. Set MATTER_HOME to an absolute path to choose your data folder.
 
-Предварительный выпуск. Первый запуск на чистой системе не проверен. Сторонние шейдерпаки устанавливаются отдельно. Клиент, утилита импорта и вычисленные таблицы входят в файл. Файлы Mojang и сохранения игроков в него не входят.
+English is the default. Use **Settings → Game → Launcher language** to switch to Russian. Game language is a separate option. Find graphics presets under Settings → Performance.
 
-## Сборка в PowerShell
+Preview build. First launch on a clean PC has not been tested. Shader packs are separate. No Mojang game files or player saves are bundled.
 
-Нужны Rust MSVC, инструменты сборки Visual Studio, Git и Python 3.11+. Подготовь ресурсы из своей игры по инструкции Horizon или используй архив таблиц facts.zip из этого выпуска в папке bundle.
+## Build from PowerShell
 
+Requires Rust MSVC, Visual Studio build tools, Git and Python 3.11+. Prepare resources from your own game following Horizon instructions or put the release facts.zip into bundle.
 ~~~powershell
 git clone https://github.com/horizon-rust/horizon.git horizon
 git -C horizon checkout c2fa48c53ba54f2202b08cdba0fbcaf7ced29711
@@ -39,8 +40,8 @@ cargo build --release --manifest-path matter-launcher/Cargo.toml
 Copy-Item target/release/matter-launcher.exe Matter-Launcher.exe
 ~~~
 
-## Исходники и лицензии
+## Source and licensing
 
-Основа — [Horizon](https://github.com/horizon-rust/horizon/tree/c2fa48c53ba54f2202b08cdba0fbcaf7ced29711). Изменения рендера, мира и настроек находятся в matter.patch и additions. Расчёт жидкостей находится в matter-gpu, интерфейс и упаковка в matter-launcher и pack.py. Лицензия LGPL-3.0-or-later. См. LICENSE, LICENSES, THIRD_PARTY_NOTICES.md и matter-launcher/NOTICE.md.
+Based on [Horizon](https://github.com/horizon-rust/horizon/tree/c2fa48c53ba54f2202b08cdba0fbcaf7ced29711). Rendering, world and settings changes are in matter.patch and additions. See matter-gpu for the solver and matter-launcher and pack.py for the launcher and packaging. LGPL-3.0-or-later. See LICENSE, LICENSES, THIRD_PARTY_NOTICES.md and matter-launcher/NOTICE.md.
 
-Проект не связан с Mojang, Microsoft или разработчиками Horizon.
+Unaffiliated with Mojang, Microsoft and the Horizon team.

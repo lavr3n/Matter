@@ -62,30 +62,31 @@ impl Game {
     }
     /// What keeps the game from starting, if anything.
     pub fn missing(&self) -> Option<&'static str> {
-        if self.preparing { return Some("Подготовка файлов Matter…"); }
+        if self.preparing { return Some(crate::locale::pick("Preparing Matter files…", "Подготовка файлов Matter…")); }
         if self.newest().is_none() {
-            return Some("Не удалось распаковать клиент");
+            return Some(crate::locale::pick("Could not extract the game client", "Не удалось распаковать клиент"));
         }
-        (!self.resources().join("horizon-resources.json").is_file()).then_some("Нет ресурсов Minecraft 26.4.1")
+        (!self.resources().join("horizon-resources.json").is_file()).then_some(crate::locale::pick("Missing Minecraft 26.4.1 resources", "Нет ресурсов Minecraft 26.4.1"))
     }
     pub fn running(&mut self) -> bool {
         let Some(child) = &mut self.child else { return false };
         match child.try_wait() {
             Ok(None) => return true,
             Ok(Some(status)) if !status.success() => {
-                self.trouble = Some(format!("Игра закрылась с ошибкой ({status}). Подробности в консоли."));
+                self.trouble = Some(localized!("Game exited with an error ({status}). See console.", "Игра закрылась с ошибкой ({status}). Подробности в консоли."));
             }
             Ok(Some(_)) => {}
-            Err(e) => self.trouble = Some(format!("Не вижу, что с игрой: {e}")),
+            Err(e) => self.trouble = Some(localized!("Cannot read game status: {e}", "Не вижу, что с игрой: {e}")),
         }
         (self.child, self.since) = (None, None);
         false
     }
     pub fn start(&mut self, world: Option<&str>) {
         self.trouble = None;
+        if self.setting("options.txt","lang").is_none() { self.set("options.txt","lang","en_us"); }
         match self.try_start(world) {
             Ok(child) => (self.child, self.since) = (Some(child), Some(std::time::Instant::now())),
-            Err(e) => self.trouble = Some(format!("Не запустилась: {e}")),
+            Err(e) => self.trouble = Some(localized!("Launch failed: {e}", "Не запустилась: {e}")),
         }
     }
     fn try_start(&self, world: Option<&str>) -> std::io::Result<Child> {
@@ -179,7 +180,7 @@ impl Game {
             fs::rename(new, &path)
         };
         if let Err(e) = write() {
-            self.trouble = Some(format!("Настройка не сохранилась: {e}"));
+            self.trouble = Some(localized!("Could not save setting: {e}", "Настройка не сохранилась: {e}"));
         }
     }
 }

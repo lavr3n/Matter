@@ -18,14 +18,14 @@ fn install(path: &Path, packed: &[u8], hash: &str) -> io::Result<()> {
     let mut file = fs::File::create(&tmp)?;
     io::copy(&mut GzDecoder::new(packed),&mut file)?;
     drop(file);
-    if !valid(&tmp,hash) {return Err(io::Error::other("Повреждён файл Matter"))}
+    if !valid(&tmp,hash) {return Err(io::Error::other(crate::locale::pick("Damaged Matter file", "Повреждён файл Matter")))}
     fs::rename(tmp,path)
 }
 pub fn prepare(root: &Path) -> Result<(),String> {
     let bin = client(root);
     let dir = bin.parent().unwrap();
     let tmp = root.join("play/tmp");
-    let fail = |e:io::Error| format!("Подготовка Matter: {e}");
+    let fail = |e:io::Error| localized!("Preparing Matter: {e}", "Подготовка Matter: {e}");
     fs::create_dir_all(dir).map_err(fail)?;
     fs::create_dir_all(&tmp).map_err(fail)?;
     install(&bin,include_bytes!("../../bundle/horizon-client.exe.gz"),ID).map_err(fail)?;
@@ -36,7 +36,7 @@ pub fn prepare(root: &Path) -> Result<(),String> {
     let mc = [std::env::var_os("HORIZON_MINECRAFT_DIR").map(PathBuf::from),Some(root.join("minecraft")),
         root.parent().map(|p|p.join(".minecraft")),std::env::var_os("APPDATA").map(|p|PathBuf::from(p).join(".minecraft"))]
         .into_iter().flatten().find(|p|p.join(jar).is_file() && p.join(index).is_file())
-        .ok_or("Запусти Minecraft Java 26.4.1 один раз и открой Matter заново")?;
+        .ok_or(crate::locale::pick("Run Minecraft Java 26.4.1 once, then reopen Matter", "Запусти Minecraft Java 26.4.1 один раз и открой Matter заново"))?;
     let helper = dir.join("horizon-prepare.exe");
     install(&helper,include_bytes!("../../bundle/horizon-prepare.exe.gz"),include_str!("../../bundle/horizon-prepare.exe.sha")).map_err(fail)?;
     let facts = dir.join("facts.zip");
@@ -48,7 +48,7 @@ pub fn prepare(root: &Path) -> Result<(),String> {
         .arg("--output").arg(out).creation_flags(0x08000000).output().map_err(fail)?;
     if !result.status.success() {
         let _ = fs::write(root.join("play/prepare.log"),[result.stdout,result.stderr].concat());
-        return Err("Ошибка импорта Minecraft 26.4.1. См. play/prepare.log".into());
+        return Err(crate::locale::pick("Minecraft 26.4.1 import failed. See play/prepare.log", "Ошибка импорта Minecraft 26.4.1. См. play/prepare.log").into());
     }
     Ok(())
 }
