@@ -23,8 +23,12 @@ impl Game {
     pub fn find() -> Self {
         let exe = std::env::current_exe().unwrap_or_default();
         let dir = exe.parent().unwrap_or(Path::new("."));
-        let existing = |p: &Path| p.join("horizon/.local/horizon-client/26.4.1/horizon-resources.json").is_file();
-        let lab = if existing(dir) || dir.join("play/home").is_dir() {
+        let existing = |p: &Path| {
+            let res = p.join("horizon/.local/horizon-client/26.4.1");
+            res.join("horizon-resources.json").is_file()
+                && res.join("assets/minecraft/textures/gui/title/minecraft.png").is_file()
+        };
+        let lab = if existing(dir) {
             dir.to_owned()
         } else if let Some(path) = std::env::var_os("MATTER_HOME").map(PathBuf::from).filter(|p|p.is_absolute()) {
             path

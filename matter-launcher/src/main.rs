@@ -403,10 +403,11 @@ impl App {
         draw_icon(ui, Icon::Folder, folder.center(), INK);
 
         let rest = Rect::from_min_max(pos2(rect.min.x, y + 74.0), rect.max);
-        let high = if self.tall { rest.height() } else { 192.0_f32.min(rest.height()) };
-        self.console(ui, Rect::from_min_max(pos2(rest.min.x, rest.max.y - high), rest.max));
+        let high = if self.tall { rest.height() } else { 124.0_f32.min(rest.height()) };
+        let lift = if self.tall { 0.0 } else { 86.0_f32.min(rest.height() - high) };
+        self.console(ui, Rect::from_min_max(pos2(rest.min.x, rest.max.y - high - lift), rest.max - vec2(0.0, lift)));
         // The player's own pictures, where a large window has room for them.
-        let (from, to) = (rest.min.y, rest.max.y - high - 12.0);
+        let (from, to) = (rest.min.y, rest.max.y - high - lift - 12.0);
         if self.tall || to - from < 134.0 { return }
         let mut x = rest.min.x;
         for t in &self.pictures {
