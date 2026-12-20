@@ -298,6 +298,8 @@ void main() {
         int bit = dot_at.x + dot_at.y * 5;
         ink = float((glyphs[glyph * 2 + (bit >= 32 ? 1 : 0)] >> uint(bit & 31)) & 1u);
     }
-    color_out = vec4(under * 0.46 + s * ink * 0.62, 1.0);
+    // Keep the sky visible while shading the area behind the title and controls.
+    float shade = 1.0 - 0.52 * (1.0 - smoothstep(0.36,0.88,uv.x)) * smoothstep(0.30,0.64,uv.y);
+    color_out = vec4((under * 0.59 + s * ink * 0.36) * shade, 1.0);
 }
 #endif

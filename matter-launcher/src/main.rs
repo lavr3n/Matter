@@ -317,7 +317,7 @@ impl App {
     }
 
     fn side(&mut self, ui: &mut Ui, rect: Rect, running: bool) {
-        pane(rect, 28, glass(120), 0.0);
+        pane(rect, 28, glass(122), 0.0);
         let (x, w) = (rect.min.x + 12.0, rect.width() - 24.0);
         label(ui, pos2(x + 8.0, rect.min.y + 26.0), Align2::LEFT_CENTER, crate::locale::pick("Worlds", "Миры"), font(14.0), SOFT, w);
         let mut y = rect.min.y + 46.0;
@@ -329,7 +329,7 @@ impl App {
             if y + 54.0 > last { break }
             let chosen = self.world == folder;
             let at = Rect::from_min_size(pos2(x, y), vec2(w, 52.0));
-            if plate(ui, ("world", &folder), at, 17, if chosen { white(34) } else { white(0) }, white(44)) { self.world = folder.clone() }
+            if plate(ui, ("world", &folder), at, 17, if chosen { tint(self.accent(), 43) } else { white(0) }, tint(self.accent(), 57)) { self.world = folder.clone() }
             let badge = Rect::from_min_size(at.min + vec2(8.0, 9.0), Vec2::splat(34.0));
             ui.painter().rect_filled(badge, 9, if chosen { tint(self.accent(), 70) } else { white(16) });
             draw_icon(ui, if folder.is_some() { Icon::Globe } else { Icon::Plus }, badge.center(), if chosen { self.accent() } else { SOFT });
@@ -344,20 +344,28 @@ impl App {
         for (n, (name, color)) in SCENES.iter().enumerate() {
             let at = Rect::from_min_size(pos2(x, y), vec2(w, 34.0));
             let on = self.scene.1 == n;
-            if plate(ui, ("scene", n), at, 60, if on { white(30) } else { white(0) }, white(40)) && !on {
+            if plate(ui, ("scene", n), at, 60, if on { tint(*color, 46) } else { white(0) }, tint(*color, 55)) && !on {
                 self.scene = (self.scene.1, n);
                 self.changed = Instant::now();
                 self.game.set(OWN, "scene", &n.to_string());
             }
             ui.painter().circle_filled(at.min + vec2(18.0, 17.0), if on { 5.5 } else { 4.0 }, *color);
             label(ui, at.min + vec2(34.0, 17.0), Align2::LEFT_CENTER, tr(name), font(14.5), if on { INK } else { SOFT }, w - 40.0);
+            if on {
+                let c = at.right_center() - vec2(19.0, 0.0);
+                ui.painter().add(egui::Shape::line(vec![c+vec2(-4.0,0.0),c+vec2(-1.0,3.0),c+vec2(5.0,-3.0)], Stroke::new(1.7_f32,*color)));
+            }
             y += 38.0;
         }
     }
 
     fn console(&mut self, ui: &mut Ui, rect: Rect) {
-        pane(rect, 24, glass(168), 0.0);
-        label(ui, rect.min + vec2(20.0, 22.0), Align2::LEFT_CENTER, crate::locale::pick("Console", "Консоль"), bold(14.5), INK, 200.0);
+        pane(rect, 24, glass(145), 0.0);
+        let c = rect.min + vec2(26.0, 22.0);
+        let stroke = Stroke::new(1.7_f32, self.accent());
+        ui.painter().add(egui::Shape::line(vec![c+vec2(-5.0,-4.0),c+vec2(-1.0,0.0),c+vec2(-5.0,4.0)], stroke));
+        ui.painter().line_segment([c+vec2(1.0,4.0),c+vec2(7.0,4.0)],stroke);
+        label(ui, rect.min + vec2(45.0, 22.0), Align2::LEFT_CENTER, crate::locale::pick("Console", "Консоль"), bold(14.5), INK, 200.0);
         let more = Rect::from_min_size(pos2(rect.max.x - 108.0, rect.min.y + 8.0), vec2(96.0, 28.0));
         if plate(ui, "more", more, 60, white(26), white(60)) { self.tall = !self.tall }
         ui.painter().text(more.center(), Align2::CENTER_CENTER, if self.tall { crate::locale::pick("Collapse", "Свернуть") } else { crate::locale::pick("Expand", "Развернуть") }, font(12.5), INK);
@@ -380,35 +388,39 @@ impl App {
             (Some(t), ..) => t.clone(),
             (_, Some(m), _) => m.to_owned(),
             (.., Some(t)) => localized!("Playing for {} min", "Вы играете уже {} мин. Приятной игры!", t.elapsed().as_secs() / 60),
-            _ => crate::locale::pick("Minecraft in Rust with simulated water, lava and slime", "Minecraft на Rust с живой водой, лавой и слизью").to_owned(),
+            _ => crate::locale::pick("Shape flowing water, molten lava and springy slime in real time.", "Вода, лава и упругая слизь реагируют на каждый блок.").to_owned(),
         };
         let wrong = !self.game.preparing && (self.game.trouble.is_some() || self.game.missing().is_some());
-        // Over the bare scene, so it carries its own dark edge.
-        for n in 0..12 {
-            let by = Vec2::angled(n as f32 * std::f32::consts::TAU / 12.0) * if n % 2 == 0 { 1.2 } else { 2.4 };
-            label(ui, rect.min + vec2(0.0, 160.0) + by, Align2::LEFT_CENTER, &about, font(16.5), Color32::from_black_alpha(110), rect.width() - 20.0);
-        }
-        let line = label(ui, rect.min + vec2(0.0, 160.0), Align2::LEFT_CENTER, &about, font(16.5), INK, rect.width() - 20.0);
+        let caption = rect.min + vec2(17.0, 174.0);
+        ui.painter().rect_filled(Rect::from_center_size(caption - vec2(13.0,0.0), vec2(3.0,18.0)), 2, accent);
+        let line = label(ui, caption, Align2::LEFT_CENTER, &about, font(18.0), INK, rect.width() - 28.0);
         if wrong { ui.painter().circle_filled(line.right_center() + vec2(12.0, 0.0), 4.0, Color32::from_rgb(255, 120, 96)); }
         // Play, the build it starts, and the game's folder.
-        let y = rect.min.y + 186.0;
+        let y = rect.min.y + 208.0;
         let play = Rect::from_min_size(pos2(rect.min.x, y), vec2(214.0, 58.0));
         let ready = running || self.game.missing().is_none();
-        let fill = if !ready { Color32::from_rgb(70, 76, 84) } else if running { Color32::from_rgb(52, 60, 70) } else { accent };
+        let fill = if !ready { glass(165) } else if running { glass(128) } else { accent };
         let over = if ready && !running { between(accent, Color32::WHITE, 0.25) } else { fill };
         let pressed = plate(ui, "play", play, 60, fill, over);
         let ink = if running || !ready { INK } else { Color32::from_rgb(6, 10, 14) };
-        draw_icon(ui, if running { Icon::Stop } else { Icon::Play }, play.left_center() + vec2(34.0, 0.0), ink);
-        label(ui, play.left_center() + vec2(58.0, 0.0), Align2::LEFT_CENTER, if running { crate::locale::pick("Running", "Игра идёт") } else { crate::locale::pick("Play", "Играть") }, bold(20.0), ink, 150.0);
+        let action = if running { locale::pick("Running", "Игра идёт") } else { locale::pick("Play", "Играть") };
+        let text = ui.painter().layout_no_wrap(action.into(), bold(20.0), ink);
+        let middle = play.center() + vec2(12.0,0.0);
+        draw_icon(ui, if running { Icon::Stop } else { Icon::Play }, middle - vec2(text.size().x * 0.5 + 18.0,0.0), ink);
+        ui.painter().galley(middle - text.size()*0.5, text, ink);
         // Closing the game from here would lose what it hasn't saved, so a running one is left alone.
         if pressed && ready && !running { self.game.start(self.world.as_deref()) }
         let build = Rect::from_min_size(pos2(play.max.x + 12.0, y), vec2(214.0, 58.0));
-        pane(build, 60, glass(112), 0.0);
+        pane(build, 60, glass(128), 0.0);
+        let status = build.right_center() - vec2(25.0,0.0);
+        let indicator = if wrong { Color32::from_rgb(255,122,100) } else if ready { accent } else { SOFT };
+        ui.painter().circle_filled(status,8.0,tint(indicator,38));
+        ui.painter().circle_filled(status,3.5,indicator);
         label(ui, build.min + vec2(26.0, 19.0), Align2::LEFT_CENTER, crate::locale::pick("Game build", "Сборка игры"), font(12.5), SOFT, 180.0);
         let age = self.game.build_age().map_or(crate::locale::pick("None", "нет").into(), ago);
         label(ui, build.min + vec2(26.0, 39.0), Align2::LEFT_CENTER, &age, bold(15.5), INK, 180.0);
         let folder = Rect::from_min_size(pos2(build.max.x + 12.0, y), vec2(58.0, 58.0));
-        if plate(ui, "folder", folder, 60, glass(112), white(44)) { self.game.open(&self.game.home()) }
+        if plate(ui, "folder", folder, 60, glass(128), glass(104)) { self.game.open(&self.game.home()) }
         draw_icon(ui, Icon::Folder, folder.center(), INK);
 
         let rest = Rect::from_min_max(pos2(rect.min.x, y + 74.0), rect.max);
@@ -430,7 +442,7 @@ impl App {
     fn worlds(&mut self, ui: &mut Ui, rect: Rect, running: bool) {
         ui.painter().text(rect.min + vec2(20.0, 24.0), Align2::LEFT_CENTER, crate::locale::pick("Worlds", "Миры"), bold(30.0), INK);
         let button = Rect::from_min_size(pos2(rect.max.x - 190.0, rect.min.y + 4.0), vec2(190.0, 42.0));
-        if plate(ui, "saves", button, 60, glass(112), white(44)) { self.game.open(&self.game.home().join("saves")) }
+        if plate(ui, "saves", button, 60, glass(128), glass(104)) { self.game.open(&self.game.home().join("saves")) }
         draw_icon(ui, Icon::Folder, button.left_center() + vec2(24.0, 0.0), INK);
         label(ui, button.left_center() + vec2(44.0, 0.0), Align2::LEFT_CENTER, crate::locale::pick("Worlds folder", "Папка миров"), font(15.0), INK, 140.0);
         if self.worlds.is_empty() {
@@ -442,7 +454,7 @@ impl App {
         for (name, when) in names {
             if y + 66.0 > rect.max.y { break }
             let at = Rect::from_min_size(pos2(rect.min.x, y), vec2(rect.width(), 62.0));
-            pane(at, 24, glass(138), 0.0);
+            pane(at, 24, glass(118), 0.0);
             label(ui, at.min + vec2(20.0, 22.0), Align2::LEFT_CENTER, &name, bold(17.0), INK, at.width() - 190.0);
             label(ui, at.min + vec2(20.0, 43.0), Align2::LEFT_CENTER, &localized!("Last played {when}", "Играли {when}"), font(13.0), SOFT, at.width() - 190.0);
             if !running && self.game.missing().is_none() {
@@ -458,7 +470,7 @@ impl App {
 
     fn settings(&mut self, ui: &mut Ui, rect: Rect, running: bool) {
         let head = Rect::from_min_size(rect.min - vec2(0.0, 12.0), vec2(rect.width(), 70.0));
-        pane(head, 26, glass(150), 0.0);
+        pane(head, 26, glass(128), 0.0);
         ui.painter().text(head.min + vec2(22.0, 25.0), Align2::LEFT_CENTER, crate::locale::pick("Settings", "Настройки"), bold(23.0), INK);
         let note = if running { crate::locale::pick("Close the game to edit", "Закрой игру, чтобы менять") } else { crate::locale::pick("Applied on launch", "Сработают при запуске") };
         label(ui, head.min + vec2(22.0, 50.0), Align2::LEFT_CENTER, note, font(13.0), SOFT, 240.0);
@@ -466,7 +478,7 @@ impl App {
         for (n, (name, _)) in SECTIONS.iter().enumerate() {
             let at = Rect::from_min_size(pos2(x, head.min.y + 15.0), vec2(130.0, 40.0));
             let on = self.section == n;
-            if plate(ui, ("section", n), at, 60, if on { white(70) } else { white(14) }, white(if on { 70 } else { 44 })) { self.section = n; self.read = None }
+            if plate(ui, ("section", n), at, 60, if on { tint(self.accent(), 70) } else { white(14) }, if on { tint(self.accent(), 76) } else { white(44) }) { self.section = n; self.read = None }
             ui.painter().text(at.center(), Align2::CENTER_CENTER, tr(name), if on { bold(14.0) } else { font(14.0) }, INK);
             x += 136.0;
         }
@@ -481,7 +493,7 @@ impl App {
             for (n, Mode(name, about, lines)) in MODES.iter().enumerate() {
                 let at = Rect::from_min_size(rest.min + vec2((each + 12.0) * n as f32, 0.0), vec2(each, 74.0));
                 let on = self.mode == Some(n);
-                let fill = glass(138);
+                let fill = glass(118);
                 if plate(ui, ("mode", n), at, 24, fill, if running { fill } else { between(fill, white(90), 0.35) }) && !running {
                     for (file, key, value) in *lines { self.game.set(file, key, value) }
                     self.read = None;
@@ -497,7 +509,7 @@ impl App {
         let step = ((rect.max.y - y) / SECTIONS[self.section].1.len() as f32).clamp(46.0, 62.0);
         for (n, Choice(name, about, file, key, choices)) in SECTIONS[self.section].1.iter().enumerate() {
             let at = Rect::from_min_size(pos2(rect.min.x, y), vec2(rect.width(), step - 4.0));
-            pane(at, 20, glass(150), 0.0);
+            pane(at, 20, glass(128), 0.0);
             let each = 98.0;
             let wide = each * choices.len() as f32;
             let room = at.width() - wide - 48.0;
@@ -567,7 +579,7 @@ impl eframe::App for App {
             self.handle(ui, all);
             self.side(ui, Rect::from_min_max(all.min + Vec2::splat(14.0), pos2(all.min.x + 256.0, all.max.y - 14.0)), running);
             let tabs = Rect::from_min_size(pos2(all.min.x + 278.0, all.min.y + 14.0), vec2(344.0, 46.0));
-            pane(tabs, 60, glass(120), 0.0);
+            pane(tabs, 60, glass(122), 0.0);
             let mut x = tabs.min.x + 5.0;
             for (page, name, w) in [(Page::Home, crate::locale::pick("Home", "Главная"), 104.0), (Page::Worlds, crate::locale::pick("Worlds", "Миры"), 92.0), (Page::Settings, crate::locale::pick("Settings", "Настройки"), 138.0)] {
                 let at = Rect::from_min_size(pos2(x, tabs.min.y + 5.0), vec2(w - 2.0, 36.0));
@@ -576,7 +588,7 @@ impl eframe::App for App {
                     // One drop that flows from tab to tab.
                     let left = ctx.animate_value_with_time(Id::new("tab drop x"), at.min.x, 0.22);
                     let wide = ctx.animate_value_with_time(Id::new("tab drop w"), at.width(), 0.22);
-                    pane(Rect::from_min_size(pos2(left, at.min.y), vec2(wide, at.height())), 60, white(46), 0.0);
+                    pane(Rect::from_min_size(pos2(left, at.min.y), vec2(wide, at.height())), 60, tint(self.accent(), 74), 0.0);
                 }
                 if plate(ui, ("tab", name), at, 60, white(0), if on { white(0) } else { white(26) }) { self.page = page }
                 ui.painter().text(at.center(), Align2::CENTER_CENTER, tr(name), if on { bold(15.0) } else { font(15.0) }, if on { INK } else { SOFT });
@@ -606,7 +618,7 @@ impl eframe::App for App {
 
         if let Some(file) = self.shot.clone() {
             self.frames += 1;
-            if self.frames == 40 { ctx.send_viewport_cmd(ViewportCommand::Screenshot(Default::default())) }
+            if self.frames >= 40 && !self.game.preparing && self.frames % 10 == 0 { ctx.send_viewport_cmd(ViewportCommand::Screenshot(Default::default())) }
             let taken = ctx.input(|i| i.events.iter().find_map(|e| match e { egui::Event::Screenshot { image, .. } => Some(image.clone()), _ => None }));
             if let Some(i) = taken {
                 let saved = image::save_buffer(&file, i.as_raw(), i.size[0] as u32, i.size[1] as u32, image::ColorType::Rgba8);

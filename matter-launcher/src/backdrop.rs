@@ -58,15 +58,12 @@ struct Targets {
     full: [(glow::Framebuffer, glow::Texture); 2],
     /// Half the size, for the blur.
     half: [(glow::Framebuffer, glow::Texture); 2],
-    /// How the glass slopes; not a colour, so it needs signs.
-    slope: [(glow::Framebuffer, glow::Texture); 2],
 }
 pub struct Backdrop {
     scene: glow::Program,
     letters: glow::Program,
     halve: glow::Program,
     blur: glow::Program,
-    field: glow::Program,
     glass: glow::Program,
     points: glow::VertexArray,
     targets: std::sync::Mutex<Option<Targets>>,
@@ -89,8 +86,8 @@ unsafe fn program(gl: &glow::Context, define: &str, text: &str) -> Result<glow::
         Ok(program)
     }
 }
-unsafe fn target(gl: &glow::Context, w: i32, h: i32, signed: bool) -> Result<(glow::Framebuffer, glow::Texture), String> {
-    let (inner, kind) = if signed { (glow::RGBA16F, glow::HALF_FLOAT) } else { (glow::RGBA8, glow::UNSIGNED_BYTE) };
+unsafe fn target(gl: &glow::Context, w: i32, h: i32) -> Result<(glow::Framebuffer, glow::Texture), String> {
+    let (inner, kind) = (glow::RGBA8, glow::UNSIGNED_BYTE);
     unsafe {
         let texture = gl.create_texture()?;
         gl.bind_texture(glow::TEXTURE_2D, Some(texture));
@@ -116,7 +113,6 @@ impl Backdrop {
                 letters: program(gl, "#define LETTERS", scenes)?,
                 halve: program(gl, "#define HALVE", glass)?,
                 blur: program(gl, "#define BLUR", glass)?,
-                field: program(gl, "#define FIELD", glass)?,
                 glass: program(gl, "#define GLASS", glass)?,
                 points: gl.create_vertex_array()?,
                 targets: std::sync::Mutex::new(None),
@@ -167,15 +163,15 @@ impl Backdrop {
             gl.active_texture(glow::TEXTURE0);
             if kept.as_ref().is_none_or(|t| t.size != size) {
                 if let Some(old) = kept.take() {
-                    for (frame, texture) in [old.small].into_iter().chain(old.full).chain(old.half).chain(old.slope) {
+                    for (frame, texture) in [old.small].into_iter().chain(old.full).chain(old.half) {
                         gl.delete_framebuffer(frame);
                         gl.delete_texture(texture);
                     }
                 }
-                let two = |w, h, signed| -> Result<_, String> { Ok([target(gl, w, h, signed)?, target(gl, w, h, signed)?]) };
+                let two = |w, h| -> Result<_, String> { Ok([target(gl, w, h)?, target(gl, w, h)?]) };
                 let made = (|| -> Result<_, String> {
                     let small_size = [(w / letter[0] * 2.0).ceil() as i32, (h / letter[1] * 3.0).ceil() as i32];
-                    Ok(Targets { size, small: target(gl, small_size[0], small_size[1], false)?, small_size, full: two(size[0], size[1], false)?, half: two(half[0], half[1], false)?, slope: two(size[0], size[1], true)? })
+                    Ok(Targets { size, small: target(gl, small_size[0], small_size[1])?, small_size, full: two(size[0], size[1])?, half: two(half[0], half[1])? })
                 })();
                 *kept = made.ok();
             }
@@ -196,13 +192,13 @@ impl Backdrop {
                     gl.uniform_2_f32(at("box").as_ref(), letter[0], letter[1]);
                     gl.uniform_1_u32_slice(at("glyphs").as_ref(), &packed());
                 });
+                self.soften(gl, &t.full, size, 2.4 * scale);
                 // A button on a panel is glass over glass: it sees the panel already drawn.
                 let inner = |n: usize| panes.iter().take(n).any(|p| p.rect.expand(0.5).contains_rect(panes[n].rect));
                 let (upper, lower): (Vec<usize>, Vec<usize>) = (0..panes.len()).partition(|n| inner(*n));
                 for (layer, which) in [lower, upper].into_iter().enumerate() {
                     let panes: Vec<&Pane> = which.iter().take(PANES).map(|n| &panes[*n]).collect();
                     let place: Vec<f32> = panes.iter().flat_map(|p| [p.rect.min.x, p.rect.min.y, p.rect.width(), p.rect.height()]).map(|v| v * scale).collect();
-                    // Only what stands on the scene itself throws a shadow.
                     let looks: Vec<f32> = panes.iter().flat_map(|p| [p.round * scale, p.much, if layer == 0 { 1.0 } else { 0.0 }]).collect();
                     let tints: Vec<f32> = panes.iter().flat_map(|p| p.tint.map(|v| (v + p.lift * 0.06).min(1.0))).collect();
                     let set = |at: &dyn Fn(&str) -> Option<glow::UniformLocation>| {
@@ -217,11 +213,9 @@ impl Backdrop {
                     };
                     let seen = t.full[layer].1;
                     self.pass(gl, self.halve, Some(t.half[0].0), half, &[("sharp", seen)], |at| gl.uniform_2_f32(at("size").as_ref(), w, h));
-                    self.soften(gl, &t.half, half, if layer == 0 { 7.0 } else { 3.0 } * scale);
-                    self.pass(gl, self.field, Some(t.slope[0].0), size, &[], &set);
-                    self.soften(gl, &t.slope, size, 6.0 * scale);
+                    self.soften(gl, &t.half, half, if layer == 0 { 11.0 } else { 4.0 } * scale);
                     let into = if layer == 0 { Some(t.full[1].0) } else { screen };
-                    self.pass(gl, self.glass, into, size, &[("sharp", seen), ("blurred", t.half[0].1), ("field", t.slope[0].1)], &set);
+                    self.pass(gl, self.glass, into, size, &[("sharp", seen), ("blurred", t.half[0].1)], &set);
                 }
             }
             for n in (0..3).rev() {

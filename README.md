@@ -4,6 +4,8 @@
 
 A Rust launcher and unofficial client with GPU simulation for water, lava and slime.
 
+![Matter launcher](screens/launcher.png)
+
 ![Water](screens/water.webp)
 
 | Lava | Slime |
