@@ -1,0 +1,24 @@
+[package]
+name = "matter-launcher"
+version = "0.1.0"
+edition = "2024"
+license = "LGPL-3.0-or-later"
+description = "Starts Matter, Minecraft in Rust with simulated liquids"
+
+[workspace]
+
+[dependencies]
+flate2 = "1"
+sha2 = "0.10"
+eframe = { version = "0.31.1", default-features = false, features = ["glow", "default_fonts"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[build-dependencies]
+winresource = "0.1"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

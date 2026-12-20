@@ -1,0 +1,19 @@
+[package]
+name = "matter-gpu"
+version = "0.1.0"
+edition = "2024"
+license = "LGPL-3.0-or-later"
+
+[workspace]
+
+[dependencies]
+bytemuck = { version = "1.25", features = ["derive"] }
+wgpu = { version = "31.0.1", default-features = false, features = ["std", "vulkan", "dx12", "wgsl"] }
+
+[dev-dependencies]
+pollster = "0.4"
+png = "0.18"
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = false

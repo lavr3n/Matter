@@ -1,0 +1,458 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 1672aaa0..bc8bd1e0 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -2670,6 +2670,7 @@ dependencies = [
+  "image-webp",
+  "log",
+  "lz4_flex",
++ "matter-gpu",
+  "miniz_oxide 0.8.9",
+  "naga",
+  "png",
+@@ -2791,6 +2792,7 @@ name = "horizon-game"
+ version = "0.1.0"
+ dependencies = [
+  "horizon-client",
++ "horizon-client-render",
+  "horizon-core",
+  "horizon-gamecontroller",
+  "horizon-guest-stack",
+@@ -4333,6 +4335,14 @@ version = "0.2.3"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "fc04a4c58212d57930a24bf47d3fa87485264a3a054e9c10e042eb373573ad3c"
+ 
++[[package]]
++name = "matter-gpu"
++version = "0.1.0"
++dependencies = [
++ "bytemuck",
++ "wgpu",
++]
++
+ [[package]]
+ name = "maybe-owned"
+ version = "0.3.4"
+diff --git a/crates/horizon-client-render/Cargo.toml b/crates/horizon-client-render/Cargo.toml
+index 6339d7aa..48800b1c 100644
+--- a/crates/horizon-client-render/Cargo.toml
++++ b/crates/horizon-client-render/Cargo.toml
+@@ -40,6 +40,8 @@ horizon-shaders = { path = "../horizon-shaders" }
+ horizon-system = { path = "../horizon-system" }
+ horizon-threads = { path = "../horizon-threads" }
+ horizon-world = { path = "../horizon-world" }
++# The GPU solver behind `matter.rs`.
++matter-gpu = { path = "../../../matter-gpu" }
+ ab_glyph = "0.2.32"
+ base64 = "0.22"
+ bytemuck = { version = "1.24", features = ["derive"] }
+diff --git a/crates/horizon-client-render/src/gfx.rs b/crates/horizon-client-render/src/gfx.rs
+index b5af70b6..2a13bb0d 100644
+--- a/crates/horizon-client-render/src/gfx.rs
++++ b/crates/horizon-client-render/src/gfx.rs
+@@ -1972,6 +1972,7 @@ pub struct Renderer {
+     reuse: Arc<reuse::Reuse>,
+     /// Frames are finished and submitted on its submit thread ([`submit`]).
+     pub queue: submit::Queue,
++    matter: crate::matter::Matter,
+     /// The last frame went to the submit thread; whether the swapchain doesn't pace it
+     /// ([`Self::unpaced`]). The next frame takes it in ([`Self::land_frame`]).
+     deferred: Option<bool>,
+@@ -5611,6 +5612,7 @@ impl Renderer {
+             device,
+             reuse,
+             queue: submit::Queue::new(queue, submit::wanted()),
++            matter: Default::default(),
+             deferred: None,
+             device_lost,
+             config,
+@@ -11797,6 +11799,12 @@ impl Renderer {
+         let pack = self.pack_blocks(frame, fog, globals.fog_ends, &globals);
+         // Draw native world primitives with the world’s jittered projection and pixel widths.
+         let world_primitives = !frame.title && {
++            if let Some([field, info, beads, used]) =
++                self.world_primitives.pipelines.buffers_of(crate::matter::PIPELINE)
++            {
++                let at = frame.camera.to_array();
++                self.matter.frame(&self.device, &self.queue, at, field, info, beads, used);
++            }
+             let (uploads, encoder) = (&mut self.uploads, &mut encoder);
+             self.world_primitives
+                 .set_core_blocks(&pack, views.primary(), pose, jitter, fog_color);
+@@ -14433,6 +14441,7 @@ impl Renderer {
+                         &self.device,
+                         &mut encoder,
+                         world_depth.texture(),
++                        world_view.texture(),
+                     );
+                     pass = world_pass_after_culling(
+                         &mut encoder,
+diff --git a/crates/horizon-client-render/src/gfx/mod_pipelines.rs b/crates/horizon-client-render/src/gfx/mod_pipelines.rs
+index 712d32ce..de583544 100644
+--- a/crates/horizon-client-render/src/gfx/mod_pipelines.rs
++++ b/crates/horizon-client-render/src/gfx/mod_pipelines.rs
+@@ -194,6 +194,8 @@ struct Compiled {
+ /// The opaque world's depth as this frame copied it, for the pipelines that read it.
+ struct SceneDepth {
+     texture: wgpu::Texture,
++    /// The colour that goes with it.
++    color: wgpu::Texture,
+     group: wgpu::BindGroup,
+     /// Made under `frame_targets::made`'s own scopes. A scaled screenshot's frame makes it
+     /// without them (its own scopes catch a failure), so the next window frame makes it again.
+@@ -279,6 +281,16 @@ impl ModPipelines {
+                     count: None,
+                 },
+                 uniform(1, wgpu::ShaderStages::FRAGMENT),
++                wgpu::BindGroupLayoutEntry {
++                    binding: 2,
++                    visibility: wgpu::ShaderStages::FRAGMENT,
++                    ty: wgpu::BindingType::Texture {
++                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
++                        view_dimension: wgpu::TextureViewDimension::D2,
++                        multisampled: false,
++                    },
++                    count: None,
++                },
+             ],
+         });
+         let core_block_entries: Vec<wgpu::BindGroupLayoutEntry> = (0..4)
+@@ -367,7 +379,8 @@ impl ModPipelines {
+         let inverse = buffer("Mod pipeline inverse view", 64, wgpu::BufferUsages::UNIFORM);
+         // A depth texture reads 0 until something is drawn into it: the sky everywhere.
+         let sky = depth_texture(device, [1, 1], wgpu::TextureUsages::RENDER_ATTACHMENT);
+-        let sky = depth_group(device, &depth_layout, &sky, &inverse);
++        let no_color = color_texture(device, [1, 1], color_format);
++        let sky = depth_group(device, &depth_layout, &sky, &no_color, &inverse);
+         let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+             label: Some("Mod pipelines"),
+             layout: &group_layout,
+@@ -780,6 +793,12 @@ impl ModPipelines {
+         }
+     }
+ 
++    /// The buffers of pipeline `id`, once its slot has them.
++    pub fn buffers_of(&self, id: &str) -> Option<&[wgpu::Buffer]> {
++        let slot = self.buffer_ids.iter().position(|b| b.as_deref() == Some(id))?;
++        self.buffers.get(slot).map(Vec::as_slice).filter(|b| !b.is_empty())
++    }
++
+     /// After a frame whose uploads never reached the GPU: the next frame uploads every buffer's
+     /// contents again.
+     pub fn forget(&mut self) {
+@@ -1034,6 +1053,7 @@ impl ModPipelines {
+         device: &wgpu::Device,
+         encoder: &mut wgpu::CommandEncoder,
+         depth: &wgpu::Texture,
++        color: &wgpu::Texture,
+     ) {
+         if !self.wants_scene_depth() {
+             return;
+@@ -1054,9 +1074,11 @@ impl ModPipelines {
+                     [size.width, size.height],
+                     wgpu::TextureUsages::COPY_DST,
+                 );
+-                let group = depth_group(device, &self.depth_layout, &texture, &self.inverse);
++                let color = color_texture(device, [size.width, size.height], self.color_format);
++                let group = depth_group(device, &self.depth_layout, &texture, &color, &self.inverse);
+                 SceneDepth {
+                     texture,
++                    color,
+                     group,
+                     checked,
+                 }
+@@ -1066,6 +1088,14 @@ impl ModPipelines {
+             return;
+         };
+         encoder.copy_texture_to_texture(depth.as_image_copy(), scene.texture.as_image_copy(), size);
++        // A target that can't be copied (multisampled) leaves the last colour.
++        if color.usage().contains(wgpu::TextureUsages::COPY_SRC)
++            && color.sample_count() == 1
++            && color.size() == size
++            && color.format() == scene.color.format()
++        {
++            encoder.copy_texture_to_texture(color.as_image_copy(), scene.color.as_image_copy(), size);
++        }
+         self.copied = true;
+     }
+ 
+@@ -1201,11 +1231,12 @@ fn depth_texture(
+     })
+ }
+ 
+-/// Group 1 over `depth`, with the inverse view.
++/// Group 1 over `depth` and `color`, with the inverse view.
+ fn depth_group(
+     device: &wgpu::Device,
+     layout: &wgpu::BindGroupLayout,
+     depth: &wgpu::Texture,
++    color: &wgpu::Texture,
+     inverse: &wgpu::Buffer,
+ ) -> wgpu::BindGroup {
+     device.create_bind_group(&wgpu::BindGroupDescriptor {
+@@ -1222,10 +1253,39 @@ fn depth_group(
+                 binding: 1,
+                 resource: inverse.as_entire_binding(),
+             },
++            wgpu::BindGroupEntry {
++                binding: 2,
++                resource: wgpu::BindingResource::TextureView(
++                    &color.create_view(&Default::default()),
++                ),
++            },
+         ],
+     })
+ }
+ 
++/// The world's colour, copied with its depth.
++fn color_texture(
++    device: &wgpu::Device,
++    [width, height]: [u32; 2],
++    format: wgpu::TextureFormat,
++) -> wgpu::Texture {
++    device.create_texture(&wgpu::TextureDescriptor {
++        label: Some("Mod pipeline scene colour"),
++        size: wgpu::Extent3d {
++            width,
++            height,
++            depth_or_array_layers: 1,
++        },
++        mip_level_count: 1,
++        sample_count: 1,
++        dimension: wgpu::TextureDimension::D2,
++        format,
++        usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
++        view_formats: &[],
++        texture_binding_view_dimension: None,
++    })
++}
++
+ fn gpu_refusal(built: &Built, error: &str) -> String {
+     format!(
+         "render pipeline {} from mod {} refused by the GPU: {error}",
+@@ -1452,7 +1512,7 @@ mod tests {
+         drop(first);
+         primitives
+             .pipelines
+-            .copy_scene_depth(device, &mut encoder, &depth);
++            .copy_scene_depth(device, &mut encoder, &depth, &color);
+         let mut rest = pass(&mut encoder, false);
+         if drawn {
+             primitives.draw_through(&mut rest, &mut next, last);
+diff --git a/crates/horizon-client-render/src/lib.rs b/crates/horizon-client-render/src/lib.rs
+index 550ae7e6..7c80c164 100644
+--- a/crates/horizon-client-render/src/lib.rs
++++ b/crates/horizon-client-render/src/lib.rs
+@@ -82,6 +82,7 @@ pub mod logging;
+ pub mod mark_sprite;
+ pub mod menu_blur;
+ pub mod menu_style;
++pub mod matter;
+ pub mod mesher;
+ pub mod minimap;
+ pub mod mipmap;
+diff --git a/crates/horizon-client-render/src/mesher.rs b/crates/horizon-client-render/src/mesher.rs
+index a7b9ed91..570af470 100644
+--- a/crates/horizon-client-render/src/mesher.rs
++++ b/crates/horizon-client-render/src/mesher.rs
+@@ -2900,6 +2900,7 @@ impl Mesher<'_> {
+                     }
+                     let cell = row + xi;
+                     let state = &info[id as usize];
++                    let simulated = crate::matter::hides([center.x * 16 + x, base_y + y, center.z * 16 + z]);
+                     if state.fluid.kind() != FluidKind::Empty {
+                         let blocks = &pad.blocks;
+                         // Fast path: a fluid cell surrounded on all 6 sides by the exact
+@@ -2911,7 +2912,7 @@ impl Mesher<'_> {
+                             && blocks[cell + P] == id
+                             && blocks[cell - 1] == id
+                             && blocks[cell + 1] == id;
+-                        if !submerged_same {
++                        if !submerged_same && !simulated {
+                             let start = [out.solid.len(), out.translucent.len()];
+                             let shade = (
+                                 self.nether_shading,
+@@ -2937,7 +2938,7 @@ impl Mesher<'_> {
+                             }
+                         }
+                     }
+-                    if !state.model {
++                    if !state.model || simulated {
+                         continue;
+                     }
+                     let world = BlockPos::new(center.x * 16 + x, base_y + y, center.z * 16 + z);
+diff --git a/crates/horizon-client-render/src/mod_pipelines.rs b/crates/horizon-client-render/src/mod_pipelines.rs
+index 441ab2b2..7a6a7276 100644
+--- a/crates/horizon-client-render/src/mod_pipelines.rs
++++ b/crates/horizon-client-render/src/mod_pipelines.rs
+@@ -136,6 +136,25 @@ const SCENE_DEPTH_PRELUDE: &str = "\
+ // From the view's clip space back to blocks relative to the camera: the inverse of the jittered
+ // view the world is drawn with.
+ @group(1) @binding(1) var<uniform> horizon_pipeline_scene_inverse: mat4x4<f32>;
++@group(1) @binding(2) var horizon_pipeline_scene_color: texture_2d<f32>;
++// The opaque world's colour, in linear light, as a ray from `start` (blocks, relative to the
++// camera) along `way` meets it after about `reach` blocks: looked up where that point is on screen.
++fn pipeline_scene_toward(input: PipelineInput, start: vec3<f32>, way: vec3<f32>, reach: f32) -> vec3<f32> {
++    let o = horizon_pipeline_scene_inverse * vec4<f32>(0.0, 0.0, 0.5, 1.0);
++    let x = horizon_pipeline_scene_inverse * vec4<f32>(1.0, 0.0, 0.5, 1.0);
++    let y = horizon_pipeline_scene_inverse * vec4<f32>(0.0, 1.0, 0.5, 1.0);
++    let middle = o.xyz / o.w - frame.eye;
++    let right = x.xyz / x.w - o.xyz / o.w;
++    let up = y.xyz / y.w - o.xyz / o.w;
++    let far = length(middle);
++    let to = start + way * reach - frame.eye;
++    let ahead = max(dot(to, middle / far), 0.05);
++    let screen = vec2<f32>(dot(to, right) / dot(right, right), dot(to, up) / dot(up, up)) * far / ahead;
++    let size = vec2<i32>(textureDimensions(horizon_pipeline_scene_color));
++    let at = vec2<f32>(screen.x * 0.5 + 0.5, 0.5 - screen.y * 0.5) * vec2<f32>(size);
++    let texel = textureLoad(horizon_pipeline_scene_color, clamp(vec2<i32>(floor(at)), vec2<i32>(0), size - 1), 0);
++    return horizon_decode(texel.rgb);
++}
+ // The opaque world's depth behind this fragment: reversed, nearer is greater, 0 over the sky.
+ fn pipeline_scene_depth(input: PipelineInput) -> f32 {
+     let size = vec2<i32>(textureDimensions(horizon_pipeline_scene_depth));
+@@ -350,7 +369,7 @@ impl<'a> Features<'a> {
+     /// How many bindings the prelude declares.
+     fn bindings(self) -> usize {
+         2 + if self.textured { 3 } else { 0 }
+-            + if self.scene_depth { 2 } else { 0 }
++            + if self.scene_depth { 3 } else { 0 }
+             + self.buffers.len()
+     }
+ 
+@@ -397,6 +416,10 @@ impl Pipelines {
+         generation: u64,
+     ) -> Result<Self, String> {
+         Self::build(registered(), generation, |file| {
++            // The game's own liquid, which no pack or mod folder holds.
++            if file == crate::matter::SHADER_FILE {
++                return Ok(crate::matter::shader());
++            }
+             source.read_to_string(file).map_err(|e| e.to_string())
+         })
+     }
+diff --git a/crates/horizon-client-render/src/world.rs b/crates/horizon-client-render/src/world.rs
+index 1d34a507..b08c6288 100644
+--- a/crates/horizon-client-render/src/world.rs
++++ b/crates/horizon-client-render/src/world.rs
+@@ -901,6 +901,8 @@ impl World {
+         if chunk.section_index(y).is_none() {
+             return;
+         }
++        // Before anything can mesh it: liquid the player pours is never drawn the plain way.
++        crate::matter::changed([x, y, z], chunk.block(x & 15, y, z & 15).0);
+         let record_immediate = self.player_edit_depth > 0;
+         for dz in -1..=1 {
+             for dx in -1..=1 {
+diff --git a/crates/horizon-client/assets/horizon/lang/en_us.json b/crates/horizon-client/assets/horizon/lang/en_us.json
+index f95d0fca..77087a2e 100644
+--- a/crates/horizon-client/assets/horizon/lang/en_us.json
++++ b/crates/horizon-client/assets/horizon/lang/en_us.json
+@@ -1,4 +1,11 @@
+ {
++  "horizon.matter.title": "Liquids",
++  "horizon.matter.particles": "Liquid particles",
++  "horizon.matter.particles.low": "Low (60,000)",
++  "horizon.matter.particles.medium": "Medium (120,000)",
++  "horizon.matter.particles.high": "High (240,000)",
++  "horizon.matter.particles.ultra": "Ultra (400,000)",
++  "horizon.matter.particles.tooltip": "How much simulated water, lava and slime there can be at once. More looks fuller and costs more FPS. Changing it clears the liquid that is there.",
+   "horizon.storage.failed": "Native chunk storage failed",
+   "horizon.storage.reopen": "Reopen the world to resume saving. Player files still save on individual disconnects, but not on autosave or shutdown.",
+   "horizon.no_resources.title": "No prepared game files",
+diff --git a/crates/horizon-client/assets/horizon/lang/ru_ru.json b/crates/horizon-client/assets/horizon/lang/ru_ru.json
+index 4ab0168b..1d4c6d90 100644
+--- a/crates/horizon-client/assets/horizon/lang/ru_ru.json
++++ b/crates/horizon-client/assets/horizon/lang/ru_ru.json
+@@ -1,4 +1,11 @@
+ {
++  "horizon.matter.title": "Жидкости",
++  "horizon.matter.particles": "Частицы жидкостей",
++  "horizon.matter.particles.low": "Мало (60 000)",
++  "horizon.matter.particles.medium": "Средне (120 000)",
++  "horizon.matter.particles.high": "Много (240 000)",
++  "horizon.matter.particles.ultra": "Ультра (400 000)",
++  "horizon.matter.particles.tooltip": "Сколько живой воды, лавы и слизи может быть сразу. Чем больше, тем пышнее и тем ниже FPS. При смене налитая жидкость исчезнет.",
+   "horizon.extras.header.world": "Мир",
+   "horizon.extras.pregen": "Предгенерация чанков",
+   "horizon.extras.pregen.tooltip": "Включает /pregen в ваших одиночных мирах и мирах по локальной сети. С включёнными читами используйте /pregen start, чтобы создать область до её исследования. Не включает команду на серверах, к которым вы подключаетесь.",
+diff --git a/crates/horizon-client/src/game/modding/mods/mod.rs b/crates/horizon-client/src/game/modding/mods/mod.rs
+index 71a6c437..f5f10eb5 100644
+--- a/crates/horizon-client/src/game/modding/mods/mod.rs
++++ b/crates/horizon-client/src/game/modding/mods/mod.rs
+@@ -700,6 +700,21 @@ pub(super) fn register_render_pipelines(role: ExecutionRole) {
+     }
+     let mut pipelines = Vec::new();
+     Game::native_register_render_pipelines(&RegistrationContext::new(), &mut pipelines);
++    let liquid = mod_api::Identifier::parse(horizon_client_render::matter::PIPELINE).expect("a valid id");
++    pipelines.push(
++        mod_api::RenderPipeline::new(
++            liquid.clone(),
++            liquid,
++            mod_api::PipelineBlend::Translucent,
++            mod_api::WorldDepth::Tested,
++        )
++        .reads_scene_depth()
++        .reads_buffer("field", horizon_client_render::matter::FIELD_BYTES)
++        .reads_buffer("info", horizon_client_render::matter::INFO_BYTES)
++        .reads_buffer("beads", horizon_client_render::matter::FIELD_BYTES)
++        .reads_buffer("blocks", horizon_client_render::matter::USED_BYTES)
++        .optional(),
++    );
+     horizon_client_render::mod_pipelines::register(pipelines);
+ }
+ 
+diff --git a/crates/horizon-client/src/game/modding/native_custom_geometry.rs b/crates/horizon-client/src/game/modding/native_custom_geometry.rs
+index d5481466..a7eba243 100644
+--- a/crates/horizon-client/src/game/modding/native_custom_geometry.rs
++++ b/crates/horizon-client/src/game/modding/native_custom_geometry.rs
+@@ -90,6 +90,13 @@ impl Game<'_> {
+         for &stage in earlier {
+             draw.begin_stage(stage);
+             self.native_render_level_stage(stage, &view, draw);
++            if stage == RenderLevelStage::AfterTranslucentBlocks && horizon_client_render::matter::active() {
++                let pipelines = &self.pack.render.mod_pipelines;
++                let id = mod_api::Identifier::parse(horizon_client_render::matter::PIPELINE).expect("a valid id");
++                if let Ok(slot) = pipelines.resolve(&id).and_then(|p| pipelines.slot(p)) {
++                    let _ = draw.pipeline_screen(slot);
++                }
++            }
+         }
+         draw.begin_stage(*last);
+         self.native_submit_custom_geometry(&view, draw);
+diff --git a/crates/horizon-client/src/game/runtime/client_tick_steps.rs b/crates/horizon-client/src/game/runtime/client_tick_steps.rs
+index e0ee350a..3a2beb71 100644
+--- a/crates/horizon-client/src/game/runtime/client_tick_steps.rs
++++ b/crates/horizon-client/src/game/runtime/client_tick_steps.rs
+@@ -44,6 +44,7 @@ impl Game<'_> {
+             self.tick_sound_engine();
+             // ClientTickEvent.Post, the tick's work done.
+             self.native_client_tick_post();
++            self.matter_tick();
+             self.clock.record(started.elapsed());
+             if let Some(report) = self.clock.take_sprint_report() {
+                 self.sprint_report(&report);
+diff --git a/crates/horizon-game/Cargo.toml b/crates/horizon-game/Cargo.toml
+index e0af475e..365d5d96 100644
+--- a/crates/horizon-game/Cargo.toml
++++ b/crates/horizon-game/Cargo.toml
+@@ -9,6 +9,7 @@ description = "The game as the platform runs it: the engine's entry with the pla
+ [dependencies]
+ horizon-guest-stack = { path = "../horizon-guest-stack" }
+ horizon-client = { path = "../horizon-client", default-features = false }
++horizon-client-render = { path = "../horizon-client-render", default-features = false }
+ horizon-theme = { path = "../horizon-theme" }
+ horizon-mod-package = { path = "../horizon-mod-package", default-features = false, features = ["index"] }
+ 
+diff --git a/crates/horizon-game/src/lib.rs b/crates/horizon-game/src/lib.rs
+index 173046dc..2761af68 100644
+--- a/crates/horizon-game/src/lib.rs
++++ b/crates/horizon-game/src/lib.rs
+@@ -53,6 +53,7 @@ pub fn give_menu_look() {
+ /// first ([`give_menu_look`]); the engine alone draws vanilla's neutral one.
+ pub fn main() {
+     give_menu_look();
++    horizon_client_render::matter::register();
+     #[cfg(feature = "controllers")]
+     horizon_gamecontroller::register();
+     horizon_guest_stack::prepare_main();
