@@ -14,9 +14,13 @@ A Rust launcher and unofficial client with GPU simulation for water, lava and sl
 
 ## Getting started
 
-1. Run your copy of Minecraft Java Edition 26.4.1 once using the official launcher.
-2. Save Matter-Launcher.exe to a writable folder and open it. The client extracts and imports your local game resources. For a custom installation set HORIZON_MINECRAFT_DIR.
-3. Select a world and click Play. Set MATTER_HOME to an absolute path to choose your data folder.
+1. Save Matter-Launcher.exe to a writable folder on the drive you want to use and open it. Set MATTER_HOME to an absolute path to choose the data folder.
+2. Matter imports your Minecraft Java Edition 26.4.1 installation if it finds one. Set HORIZON_MINECRAFT_DIR for a custom location. If the resources are missing, click **Download Minecraft**. This option uses a verified copy of the upstream [Horizon launcher](https://github.com/horizon-rust/horizon/releases/tag/launcher%400.2.110) for Microsoft sign-in and requires an account that owns Java Edition. Only enter the displayed code on Microsoft's site.
+3. Watch the console while Matter fetches and verifies files from Mojang. You can cancel during the transfer. Retrying reuses completed files. Once ready, select a world or click **Play**.
+
+## Fluids in this preview
+
+Water and lava taps now follow simulation time. Only source blocks feed a stream. Where the two density fields overlap, lava develops a dark crust and steam rises above the water. Ripples and warm reflections follow the contact zone. Heated water carries bubbles into the flow. Surface reconstruction stretches fast jets along their velocity. Reflections trace the visible depth buffer and fall back to sky shading outside the frame. The particle pool reserves space for placed slime. Changes to the particle limit rebuild active sources. The particle simulation is local and bounded. Vanilla block rules still determine world state. Fabric mods are not required or bundled.
 
 English is the default. Use **Settings → Game → Launcher language** to switch to Russian. Game language is a separate option. Find graphics presets under Settings → Performance.
 

@@ -269,6 +269,7 @@ impl Matter {
             std::array::from_fn(|a| (tick.origin[a] - self.origin[a]) * FINE as i32);
         if by != [0; 3] {
             let mut encoder = device.create_command_encoder(&Default::default());
+            solver.move_homes(by);
             solver.shift(queue, &mut encoder, by);
             queue.submit([encoder.finish()]);
             self.origin = tick.origin;
@@ -291,6 +292,9 @@ impl Matter {
             queue.submit([encoder.finish()]);
         }
         if !tick.digs.is_empty() {
+            for &block in &tick.digs {
+                if let Some(first) = self.first_cell(block) { solver.release_gel(queue, first); }
+            }
             // Walls for a moment: what is buried in them is dropped.
             let cells: Vec<[u32; 3]> = tick
                 .digs
@@ -336,7 +340,8 @@ impl Matter {
         let mut sources = std::mem::take(&mut self.sources);
         for (kind, block, owed) in &mut sources {
             let speed = if *kind == Kind::Water { 13.0 } else { 9.0 };
-            *owed += speed * seconds * (FINE * FINE * matter_gpu::PER_CELL) as f32;
+            let width = FINE as f32 - if *kind == Kind::Water { 1.30 } else { 0.90 };
+            *owed += speed * seconds * width * width * matter_gpu::PER_CELL as f32;
             let Some(from) = self.first_cell(*block) else { continue };
             let many = *owed as u32;
             if let Some(solver) = &mut self.solver
@@ -344,7 +349,10 @@ impl Matter {
             {
                 *owed -= many as f32;
                 let to = from.map(|v| (v + FINE) as f32);
-                let low = [from[0] as f32, to[1] - speed * seconds, from[2] as f32];
+                // A narrower continuous jet avoids re-filling an entire horizontal slab.
+                let inset = if *kind == Kind::Water { 0.65 } else { 0.45 };
+                let low = [from[0] as f32 + inset, to[1] - speed * seconds, from[2] as f32 + inset];
+                let to = [to[0] - inset, to[1], to[2] - inset];
                 solver.run_out(queue, *kind, low, to, [0.0, -speed, 0.0], many);
             }
         }
@@ -381,14 +389,15 @@ impl Matter {
         if !self.running {
             return;
         }
-        self.run_sources(queue, if self.paused { 0.0 } else { passed.min(1.0 / 50.0) });
-        let Some(solver) = &self.solver else { return };
+
         if !self.paused {
             // Never more than a 60th of a second and a bit: catching up after a hitch would make
             // the next frame late too, and so on. The liquid slows down instead.
             self.owed = (self.owed + passed).min(1.0 / 50.0);
         }
-        let steps = (self.owed / SUBSTEP) as u32;
+        let steps = if self.paused { 0 } else { (self.owed / SUBSTEP) as u32 };
+        if steps > 0 { self.run_sources(queue, steps as f32 * SUBSTEP); }
+        let Some(solver) = &self.solver else { return };
         if steps > 0 {
             self.owed -= steps as f32 * SUBSTEP;
             let mut encoder = device.create_command_encoder(&Default::default());

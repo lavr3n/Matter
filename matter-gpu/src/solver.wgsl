@@ -255,7 +255,18 @@ fn move_particles(@builtin(global_invocation_id) id: vec3<u32>) {
     let drag = select(select(0.3, 12.0, p.kind == LAVA), SLIME_HOLD, p.kind == SLIME);
     v *= exp(-drag * (1.0 - open) * dt);
     if p.kind == SLIME { v = (v + (p.home - p.pos) * SLIME_HOME * dt) * exp(-SLIME_CALM * dt); }
-    if p.kind == WATER && params.open == 1u && p.density < params.rest * 0.85 { v += wind(p.pos) * dt; }
+    if p.kind == WATER && params.open == 1u && p.density < params.rest * 0.90 {
+        // Apply waves to connected free surfaces, not free-falling spray or submerged walls.
+        let surface_band = smoothstep(0.28, 0.62, p.density / params.rest);
+        let sheltered = smoothstep(0.68, 0.98, open);
+        v += wind(p.pos) * dt * surface_band * sheltered;
+    }
+    if p.kind == SLIME {
+        let stretch = p.home - p.pos;
+        v += stretch * smoothstep(0.7, 2.5, length(stretch)) * (dt * 1200.0);
+    }
+    // Body velocities can spike on teleport. Advance by less than one voxel.
+    v *= min(1.0, 0.45 / max(length(v) * dt, 1e-6));
     p.vel = v;
     p.c = c;
     // A wall counts as full of liquid: empty, it would let the liquid pack down against it.
@@ -279,7 +290,13 @@ fn move_particles(@builtin(global_invocation_id) id: vec3<u32>) {
     if gone(p.pos) { p.kind = 0u; }
     let surface = p.density < params.rest * 0.8;
     if p.kind == LAVA {
-        p.heat += (select(1.0, 0.25, surface) - p.heat) * (1.0 - exp(-0.35 * dt));
+        // Read the last completed density field. Water quenches the exposed skin.
+        let other = unpack4x8unorm(packed[at(vec3<i32>(floor(p.pos)))]);
+        let contact = smoothstep(0.035, 0.23, other.x);
+        let motion = smoothstep(1.5, 12.0, length(p.vel));
+        let target_heat = mix(select(1.0, 0.24 + motion * 0.35, surface), 0.03, contact);
+        p.heat = mix(p.heat, target_heat, 1.0 - exp(-(0.35 + 7.0 * contact) * dt));
+        p.vel *= exp(-dt * contact * 6.0);
     } else if p.kind == SLIME {
         let f = mat3x3(vec3(1.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0), vec3(0.0, 0.0, 1.0)) + c * dt;
         let s = p.shear;
@@ -322,13 +339,25 @@ fn draw_picture(@builtin(global_invocation_id) id: vec3<u32>) {
     let p = particles[id.x];
     if p.kind == 0u { return; }
     if p.kind == WATER && p.density < params.rest * DROPS {
-        let radius = 0.10 + 0.14 * fract(f32(id.x) * 0.61803399);
+        let radius = 0.075 + 0.105 * fract(f32(id.x) * 0.61803399);
         let place = vec3<u32>(round(clamp(fract(p.pos), vec3(radius), vec3(1.0 - radius)) * 63.0));
         let turn = u32(fract(f32(id.x) * 0.75487766) * 63.0);
         atomicMax(&beads[at(vec3<i32>(floor(p.pos)))], turn << 26u | u32(radius * 126.0) << 20u | place.x << 14u | place.y << 8u | place.z << 2u | 1u);
         return;
     }
     var k = kernel(p.pos);
+    // Broaden the quadratic kernel along the motion of a fast, thin stream.
+    // Each axis retains unit integral and the same center of mass. Keep the
+    // simulation grid unchanged: this is a surface reconstruction filter.
+    if p.kind != SLIME && p.density < params.rest * 0.92 {
+        let speed2 = dot(p.vel,p.vel);
+        let thin = 1.0 - smoothstep(0.45,0.92,p.density / params.rest);
+        let axis = p.vel * p.vel / max(speed2,1e-5);
+        let spread = axis * (0.155 * thin * smoothstep(36.0,420.0,speed2));
+        k.w[0] += spread;
+        k.w[1] -= spread * 2.0;
+        k.w[2] += spread;
+    }
     let extra = select(p.foam, p.heat, p.kind == LAVA);
     for (var n = 0; n < 27; n++) {
         let o = offset(n);
@@ -356,9 +385,24 @@ fn pack_picture(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocati
     var v = splat(cell) * 0.4;
     for (var s = 0u; s < 3u; s++) {
         let by = select(select(layer, row, s == 1u), 1u, s == 0u);
-        v += 0.1 * (splat(min(cell + by, total - 1u)) + splat(cell - min(by, cell)));
+        let prev = select(cell, cell - by, here_cell[s] > 0u);
+        let next = select(cell, cell + by, here_cell[s] + 1u < params.dims[s]);
+        v += 0.1 * (splat(prev) + splat(next));
     }
-    packed[cell] = pack4x8unorm(v / (4096.0 * 2.0 * params.rest));
+    let den = v / (4096.0 * params.rest);
+    packed[cell] = pack4x8unorm(den * 0.5);
+    // Keep the lower two list bits intact. unmark clears the upper bits every
+    // frame. Nine local contact centroids go to the shader with the block map.
+    if min(den.x, den.y) > 0.046 && den.z < 0.10 && block_total() >= 40u {
+        let tile = here_cell.xz * 3u / params.dims.xz;
+        let slot = tile.x + tile.y * 3u;
+        let first = 4u + slot * 4u;
+        atomicOr(&blocks.all[0], 4u << slot);
+        atomicAdd(&blocks.all[first], here_cell.x << 2u);
+        atomicAdd(&blocks.all[first + 1u], here_cell.y << 2u);
+        atomicAdd(&blocks.all[first + 2u], here_cell.z << 2u);
+        atomicAdd(&blocks.all[first + 3u], 4u);
+    }
 }
 
 // Spray, foam and bubbles after Ihmsen, Akinci, Akinci and Teschner, "Unified Spray, Foam and
@@ -403,6 +447,26 @@ fn make_air(@builtin(global_invocation_id) id: vec3<u32>) {
     if id.x >= params.count { return; }
     let p = particles[id.x];
     if p.kind != WATER { return; }
+    // Water carries a normalized heat load in its spare scalar. Integrate once
+    // per simulated frame, so a slow pool can boil and cooler eddies carry the
+    // last few bubbles away. No additional buffer or per-substep heat pass.
+    let center = vec3<i32>(floor(p.pos));
+    let field = 2.0 * unpack4x8unorm(packed[at(center)]);
+    let below = 2.0 * unpack4x8unorm(packed[at(center - vec3(0,1,0))]);
+    let fuel = max(min(field.y, field.w), min(below.y, below.w));
+    if fuel > 0.012 || p.spare > 0.0 {
+        let heating = smoothstep(0.012, 0.25, fuel) * 14.0;
+        let rate = heating + 3.2;
+        let hot = mix(p.spare, heating / rate, 1.0 - exp(-rate * params.frame));
+        particles[id.x].spare = select(hot, 0.0, hot < 0.002);
+        let boiling = smoothstep(0.18, 0.65, hot);
+        if random(id.x, 92u) < params.frame * 3.0 * boiling {
+            let index = atomicAdd(&airs.next, 1u) % arrayLength(&airs.all);
+            let angle = random(id.x, 94u) * 6.283185;
+            let kick = vec3(cos(angle), 3.0 + 3.0 * boiling, sin(angle));
+            airs.all[index] = Air(p.pos, 3u, p.vel * 0.6 + kick, 0.48 + 0.35 * boiling);
+        }
+    }
     let energy = clamped(0.5 * dot(p.vel, p.vel) / (CELLS * CELLS), ENERGY);
     if energy <= 0.0 { return; }
     let base = vec3<i32>(floor(p.pos)) - 1;

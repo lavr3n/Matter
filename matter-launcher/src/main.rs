@@ -10,6 +10,7 @@ mod locale;
 use locale::tr;
 mod game;
 mod bundle;
+mod download;
 mod sign;
 
 use backdrop::{Backdrop, Look, Pane};
@@ -104,6 +105,11 @@ enum Page { Home, Worlds, Settings }
 enum Icon { Play, Stop, Folder, Globe, Close, Least, Most, Plus }
 
 struct App {
+    transfer: Option<mpsc::Receiver<download::Event>>,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+    auth_code: Option<String>,
+    asset_progress: Option<f32>,
+    installing: bool,
     game: Game,
     setup: Option<std::thread::JoinHandle<Result<(), String>>>,
     backdrop: Option<Arc<Backdrop>>,
@@ -256,6 +262,7 @@ impl App {
         });
         let now = Instant::now();
         Self {
+            transfer: None, cancel: Arc::default(), auth_code: None, asset_progress: None, installing: false,
             game, setup, backdrop, born: now, page, scene: (scene, scene), changed: now, worlds: Vec::new(), world: None, log: Vec::new(),
             values: Vec::new(), section: value("--section").and_then(|s| s.parse().ok()).filter(|s| *s < SECTIONS.len()).unwrap_or(0), mode: None, tall: false, read: None, pictures: Vec::new(), logo, coming: Some(coming), shot: value("--shot").map(Into::into), frames: 0,
             press: value("--press").and_then(|p| { let (x, y) = p.split_once(',')?; Some(pos2(x.parse().ok()?, y.parse().ok()?)) }),
@@ -264,12 +271,34 @@ impl App {
     fn accent(&self) -> Color32 { SCENES[self.scene.1].1 }
 
     /// Reads the files the window shows, twice a second at most.
+    fn download_files(&mut self, ctx: &egui::Context) {
+        let (tx, rx) = mpsc::channel();
+        self.cancel = Arc::default();
+        let job = download::Job { tx, stop: self.cancel.clone() };
+        let root = self.game.lab.clone();
+        let repaint = ctx.clone();
+        self.transfer = Some(rx);
+        self.installing = false;
+        self.asset_progress = None;
+        self.game.trouble = None;
+        self.game.preparing = true;
+        self.log.clear();
+        self.tall = true;
+        self.setup = Some(std::thread::spawn(move || {
+            let result = job.download(&root);
+            repaint.request_repaint();
+            result
+        }));
+    }
+
     fn refresh(&mut self) {
         if self.read.is_some_and(|t| t.elapsed() < Duration::from_millis(500)) { return }
         self.read = Some(Instant::now());
         self.worlds = self.game.worlds();
         if self.world.as_ref().is_some_and(|w| !self.worlds.iter().any(|x| x.folder == *w)) { self.world = None }
-        self.log = self.game.log().into_iter().map(|l| l.replace("Horizon", "Matter")).collect();
+        if self.transfer.is_none() {
+            self.log = self.game.log().into_iter().map(|l| l.replace("Horizon", "Matter")).collect();
+        }
         self.values = SECTIONS[self.section].1.iter().map(|c| self.game.setting(c.2, c.3)).collect();
         let on = |m: &Mode| m.2.iter().all(|(file, key, value)| self.game.setting(file, key).is_some_and(|v| same(&v, value)));
         self.mode = MODES.iter().position(on);
@@ -369,6 +398,27 @@ impl App {
         let more = Rect::from_min_size(pos2(rect.max.x - 108.0, rect.min.y + 8.0), vec2(96.0, 28.0));
         if plate(ui, "more", more, 60, white(26), white(60)) { self.tall = !self.tall }
         ui.painter().text(more.center(), Align2::CENTER_CENTER, if self.tall { crate::locale::pick("Collapse", "Свернуть") } else { crate::locale::pick("Expand", "Развернуть") }, font(12.5), INK);
+        if let Some(code) = &self.auth_code {
+            label(ui, rect.min + vec2(20.0, 54.0), Align2::LEFT_CENTER,
+                locale::pick("Sign in via Horizon. Enter this code only on the Microsoft page.",
+                             "Вход через Horizon. Вводи код только на странице Microsoft."),
+                font(15.0), INK, rect.width()-40.0);
+            let link = Rect::from_min_size(rect.min + vec2(18.0, 72.0), vec2(276.0, 40.0));
+            if plate(ui, "verify", link, 20, white(30), white(58)) {
+                ui.ctx().open_url(egui::OpenUrl::new_tab("https://microsoft.com/devicelogin"));
+            }
+            ui.painter().text(link.center(), Align2::CENTER_CENTER, "microsoft.com/devicelogin", bold(16.0), INK);
+            ui.painter().text(link.right_center()+vec2(24.0,0.0), Align2::LEFT_CENTER, code, FontId::monospace(22.0), self.accent());
+            return;
+        }
+        if let Some(progress) = self.asset_progress {
+            let left = rect.left() + 141.0;
+            let width = rect.width() - 328.0;
+            let track = Rect::from_min_size(pos2(left, rect.top()+20.0), vec2(width, 5.0));
+            ui.painter().rect_filled(track, 3, white(30));
+            ui.painter().rect_filled(Rect::from_min_size(track.min, vec2(width * progress, 5.0)), 3, self.accent());
+            ui.painter().text(track.right_center()+vec2(12.0,0.0), Align2::LEFT_CENTER, format!("{}%", (100.0*progress) as u32), bold(13.0), INK);
+        }
         let fit = ((rect.height() - 50.0) / 17.0).max(0.0) as usize;
         if self.log.is_empty() {
             label(ui, rect.min + vec2(20.0, 50.0), Align2::LEFT_CENTER, crate::locale::pick("Game logs will appear here", "Здесь будет журнал игры"), font(13.5), SOFT, rect.width() - 40.0);
@@ -397,19 +447,39 @@ impl App {
         if wrong { ui.painter().circle_filled(line.right_center() + vec2(12.0, 0.0), 4.0, Color32::from_rgb(255, 120, 96)); }
         // Play, the build it starts, and the game's folder.
         let y = rect.min.y + 208.0;
-        let play = Rect::from_min_size(pos2(rect.min.x, y), vec2(214.0, 58.0));
-        let ready = running || self.game.missing().is_none();
+        let downloading = self.game.preparing && self.transfer.is_some();
+        let missing = !running && !self.game.preparing && self.game.missing().is_some();
+        let play = Rect::from_min_size(pos2(rect.min.x, y), vec2(if missing { 292.0 } else { 214.0 }, 58.0));
+        let stopping = downloading && self.cancel.load(std::sync::atomic::Ordering::Relaxed);
+        let ready = !self.game.preparing || (downloading && !self.installing && !stopping);
         let fill = if !ready { glass(165) } else if running { glass(128) } else { accent };
         let over = if ready && !running { between(accent, Color32::WHITE, 0.25) } else { fill };
         let pressed = plate(ui, "play", play, 60, fill, over);
         let ink = if running || !ready { INK } else { Color32::from_rgb(6, 10, 14) };
-        let action = if running { locale::pick("Running", "Игра идёт") } else { locale::pick("Play", "Играть") };
+        let action = if running { locale::pick("Running", "Игра идёт") }
+            else if self.installing { locale::pick("Installing…", "Установка…") }
+            else if stopping { locale::pick("Stopping…", "Отмена…") }
+            else if downloading { locale::pick("Cancel", "Отменить") }
+            else if missing { locale::pick("Download Minecraft", "Скачать Minecraft") }
+            else if !ready { locale::pick("Preparing…", "Подготовка…") }
+            else { locale::pick("Play", "Играть") };
         let text = ui.painter().layout_no_wrap(action.into(), bold(20.0), ink);
-        let middle = play.center() + vec2(12.0,0.0);
-        draw_icon(ui, if running { Icon::Stop } else { Icon::Play }, middle - vec2(text.size().x * 0.5 + 18.0,0.0), ink);
+        let middle = play.center() + vec2(if missing || !ready { 0.0 } else { 12.0 },0.0);
+        if ready && !missing {
+            draw_icon(ui, if running || downloading { Icon::Stop } else { Icon::Play }, middle - vec2(text.size().x * 0.5 + 18.0,0.0), ink);
+        }
         ui.painter().galley(middle - text.size()*0.5, text, ink);
-        // Closing the game from here would lose what it hasn't saved, so a running one is left alone.
-        if pressed && ready && !running { self.game.start(self.world.as_deref()) }
+        if pressed && ready && !running {
+            if downloading {
+                self.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            } else if missing {
+                self.download_files(ui.ctx());
+            } else {
+                self.transfer = None;
+                self.log.clear();
+                self.game.start(self.world.as_deref());
+            }
+        }
         let build = Rect::from_min_size(pos2(play.max.x + 12.0, y), vec2(214.0, 58.0));
         pane(build, 60, glass(128), 0.0);
         let status = build.right_center() - vec2(25.0,0.0);
@@ -459,7 +529,7 @@ impl App {
             label(ui, at.min + vec2(20.0, 43.0), Align2::LEFT_CENTER, &localized!("Last played {when}", "Играли {when}"), font(13.0), SOFT, at.width() - 190.0);
             if !running && self.game.missing().is_none() {
                 let go = Rect::from_min_size(pos2(at.max.x - 138.0, y + 11.0), vec2(126.0, 40.0));
-                if plate(ui, ("go", &name), go, 60, self.accent(), INK) { self.world = Some(name.clone()); self.game.start(Some(&name)) }
+                if plate(ui, ("go", &name), go, 60, self.accent(), INK) { self.transfer = None; self.log.clear(); self.world = Some(name.clone()); self.game.start(Some(&name)) }
                 let ink = Color32::from_rgb(6, 10, 14);
                 draw_icon(ui, Icon::Play, go.left_center() + vec2(24.0, 0.0), ink);
                 label(ui, go.left_center() + vec2(42.0, 0.0), Align2::LEFT_CENTER, crate::locale::pick("Play", "Играть"), bold(15.0), ink, 80.0);
@@ -538,6 +608,12 @@ impl App {
     }
 }
 
+impl Drop for App {
+    fn drop(&mut self) {
+        self.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 impl eframe::App for App {
     fn raw_input_hook(&mut self, _: &egui::Context, input: &mut egui::RawInput) {
         let (Some(_), Some(pos)) = (&self.shot, self.press) else { return };
@@ -550,9 +626,29 @@ impl eframe::App for App {
         }
     }
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
-        if self.setup.as_ref().is_some_and(|t| t.is_finished()) {
+        let finished = self.setup.as_ref().is_some_and(|t| t.is_finished());
+        if let Some(rx) = &self.transfer {
+            for event in rx.try_iter() {
+                match event {
+                    download::Event::Installing => { self.installing = true; self.asset_progress = None; }
+                    download::Event::Assets(n, total) => {
+                        self.asset_progress = Some(self.asset_progress.unwrap_or(0.0).max(n as f32 / total as f32));
+                    }
+                    download::Event::Prompt(code) => self.auth_code = code,
+                    download::Event::Line(line) => self.log.push(line),
+                }
+            }
+            if !finished && self.game.preparing { ctx.request_repaint_after(Duration::from_millis(150)); }
+        }
+        if finished {
+            self.auth_code = None;
+            self.installing = false;
+            self.asset_progress = None;
             self.game.preparing = false;
             self.game.trouble = self.setup.take().unwrap().join().unwrap_or_else(|_| Err(crate::locale::pick("Could not prepare files", "Ошибка подготовки файлов").into())).err();
+            if self.transfer.is_some() {
+                if let Some(error) = &self.game.trouble { self.log.push(error.clone()); }
+            }
             if self.logo.is_none() {
                 if let Ok(i) = image::open(self.game.title()) {
                     let i = i.crop_imm(0, 0, i.width(), i.height() * 44 / 64).to_rgba8();

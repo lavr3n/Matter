@@ -121,6 +121,8 @@ pub struct Solver {
     pub open: bool,
     /// Where the next particle goes once every place has been used.
     next: u32,
+    // [start, end) slots owned by an elastic block, keyed by its first grid cell.
+    elastic: Vec<(u32, u32, [i32; 3])>,
     dims: [u32; 3],
     capacity: u32,
     count: u32,
@@ -255,7 +257,7 @@ impl Solver {
             mark_air: pass("mark_air"),
             list: pass("list_blocks"),
         };
-        Self { substep: SUBSTEP, open: false, next: 0, dims, capacity, count: 0, walls, params, particles, wall_bits, packed, airs, beads, blocks, indirect, frame: 0.0.into(), time: 0.0.into(), seed: 0.into(), bodies, group, reading, passes }
+        Self { substep: SUBSTEP, open: false, next: 0, elastic: Vec::new(), dims, capacity, count: 0, walls, params, particles, wall_bits, packed, airs, beads, blocks, indirect, frame: 0.0.into(), time: 0.0.into(), seed: 0.into(), bodies, group, reading, passes }
     }
 
     pub fn count(&self) -> u32 {
@@ -264,6 +266,7 @@ impl Solver {
     /// Forget every particle and all air.
     pub fn clear(&mut self, encoder: &mut wgpu::CommandEncoder) {
         (self.count, self.next) = (0, 0);
+        self.elastic.clear();
         encoder.clear_buffer(&self.airs, 0, None);
     }
     pub fn particles(&self) -> &wgpu::Buffer {
@@ -340,7 +343,7 @@ impl Solver {
                 }
             }
         }
-        self.put(queue, new)
+        self.put(queue, new, (kind == Kind::Slime).then(|| from.map(|v| v as i32)))
     }
     /// Let `many` particles out, spread evenly over `from..to`. Called every frame with the few
     /// that frame owes, it runs as a tap does: no rows, no slices, no beat.
@@ -355,18 +358,49 @@ impl Solver {
                 new.push(Particle::new(kind, at, vel));
             }
         }
-        self.put(queue, new)
+        self.put(queue, new, None)
     }
-    /// Into the ring, over the oldest once it is full. Returns how many.
-    fn put(&mut self, queue: &wgpu::Queue, mut new: Vec<Particle>) -> u32 {
-        new.truncate(self.capacity as usize);
-        let (first, rest) = new.split_at(new.len().min((self.capacity - self.next) as usize));
-        for (at, part) in [(self.next, first), (0, rest)] {
-            queue.write_buffer(&self.particles, u64::from(at) * size_of::<Particle>() as u64, bytemuck::cast_slice(part));
+    /// A flowing source can recycle old liquid but never a live jelly block.
+    fn put(&mut self, queue: &wgpu::Queue, input: Vec<Particle>, gel: Option<[i32; 3]>) -> u32 {
+        let mut remaining = self.capacity;
+        let mut sent = 0;
+        let mut claims = Vec::new();
+        while remaining > 0 && sent < input.len() {
+            let start = self.next;
+            let mut len = remaining.min(self.capacity - start);
+            let mut occupied = false;
+            for &(lo, hi, _) in &self.elastic {
+                if lo > start { len = len.min(lo - start); }
+                if lo <= start && start < hi { len = len.min(hi - start); occupied = true; break; }
+            }
+            if !occupied {
+                len = len.min((input.len() - sent) as u32);
+                let end = sent + len as usize;
+                queue.write_buffer(&self.particles, u64::from(start) * size_of::<Particle>() as u64, bytemuck::cast_slice(&input[sent..end]));
+                self.count = self.count.max(start + len);
+                if let Some(cell) = gel { claims.push((start, start + len, cell)); }
+                sent = end;
+            }
+            remaining -= len;
+            self.next = (start + len) % self.capacity;
         }
-        self.count = self.capacity.min(self.count.max(self.next + new.len() as u32));
-        self.next = (self.next + new.len() as u32) % self.capacity;
-        new.len() as u32
+        self.elastic.extend(claims);
+        sent as u32
+    }
+    pub fn release_gel(&mut self, queue: &wgpu::Queue, first: [u32; 3]) {
+        self.elastic.retain(|&(lo, hi, cell)| {
+            if cell != first.map(|x|x as i32) { return true; }
+            queue.write_buffer(&self.particles, u64::from(lo) * size_of::<Particle>() as u64,
+                &vec![0; (hi-lo) as usize * size_of::<Particle>()]);
+            false
+        });
+    }
+    pub fn move_homes(&mut self, by: [i32; 3]) {
+        let dims = self.dims;
+        self.elastic.retain_mut(|(_, _, cell)| {
+            for a in 0..3 { cell[a] -= by[a]; }
+            (0..3).all(|a|cell[a] >= 1 && cell[a] < dims[a] as i32 - 1)
+        });
     }
     fn send_params(&self, queue: &wgpu::Queue, shift: [i32; 3], dt: f32) {
         let params = Params {

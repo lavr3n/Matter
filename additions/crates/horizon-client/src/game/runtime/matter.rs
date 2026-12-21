@@ -54,7 +54,12 @@ impl Game<'_> {
         if &*facts.name == "minecraft:slime_block" {
             return Some(Kind::Slime);
         }
-        match self.res.behaviours().facts(BlockStateId(state)).fluid.kind() {
+        // A waterlogged stair or fence is still a collision shape, not an emitter.
+        if !matches!(&*facts.name, "minecraft:water" | "minecraft:lava") { return None; }
+        let fluid = self.res.behaviours().facts(BlockStateId(state)).fluid;
+        // Spreading neighbours must never become independent infinite taps.
+        if !fluid.is_source() { return None; }
+        match fluid.kind() {
             FluidKind::Water => Some(Kind::Water),
             FluidKind::Lava => Some(Kind::Lava),
             _ => None,
@@ -69,7 +74,7 @@ impl Game<'_> {
         if side.hidden.contains(&at) {
             return Vec::new();
         }
-        if self.matter_flows(state) {
+        if self.matter_flows(state) && matches!(&*self.res.facts().get(BlockStateId(state)).name, "minecraft:water" | "minecraft:lava") {
             return vec![[0.0, 0.0, 0.0, 1.0, 1.0, 1.0]];
         }
         self.block_collision(at)
@@ -103,8 +108,11 @@ impl Game<'_> {
     pub(in crate::game) fn matter_tick(&mut self) {
         let mut kept = SIDE.lock().unwrap_or_else(|e| e.into_inner());
         let side = kept.get_or_insert_with(Side::default);
-        if matter::take_restart() {
-            self.matter_stop(side);
+        if matter::take_restart() && side.active {
+            // The replacement GPU buffers need the old walls, sources and gel homes again.
+            side.held.fill(UNSEEN);
+            for (_, age) in side.placed.values_mut() { *age = 0; }
+            matter::tell(Tick { reset: true, ..Tick::default() });
         }
         let Some(bounds) = self.player.as_ref().filter(|_| self.title.is_none()).map(|p| p.bounds()) else {
             self.matter_stop(side);
@@ -128,7 +136,7 @@ impl Game<'_> {
             if state != before && before != UNSEEN && !side.placed.contains_key(&at)
                 // Air that became a source: a bucket, a placed block, a dispenser.
                 && let Some(kind) = self.matter_kind(state)
-                && !self.matter_flows(before)
+                && (kind == Kind::Slime || !self.matter_flows(before))
                 && self.matter_kind(before) != Some(kind)
             {
                 poured.push((at, kind));
@@ -137,7 +145,8 @@ impl Game<'_> {
         (side.from, side.known) = (from, now);
         matter::watch(from, SEEN, side.known.clone(), || {
             let states = self.pack.assets.registry.len() as u32;
-            (0..states).map(|s| self.matter_flows(s) || self.matter_kind(s).is_some()).collect()
+            (0..states).map(|s| matches!(&*self.res.facts().get(BlockStateId(s)).name,
+                "minecraft:water" | "minecraft:lava" | "minecraft:slime_block")).collect()
         });
         let early = matter::take_early();
 
@@ -190,6 +199,7 @@ impl Game<'_> {
         }
 
         let mut changed = Vec::new();
+        // Do not leave stale collision boxes after changing the simulation origin.
         for (i, b) in each(BLOCKS).enumerate() {
             let at = block(origin, b);
             let state = self.world.block(at[0], at[1], at[2]).0;
@@ -206,9 +216,10 @@ impl Game<'_> {
                     tick.digs.push(at);
                 }
             }
-            let flows = self.matter_flows(state);
+            let flows = self.matter_flows(state) && matches!(&*self.res.facts().get(BlockStateId(state)).name, "minecraft:water" | "minecraft:lava");
             // What runs from a placed source is drawn by the simulation; a lake's own is not.
-            let ours = || side.placed.iter().any(|(p, (k, _))| *k != Kind::Slime && p[1] >= at[1] && (p[0] - at[0]).abs() + (p[2] - at[2]).abs() <= 9);
+            let ours = || side.placed.iter().any(|(p, (k, _))| *k != Kind::Slime &&
+                &*self.res.facts().get(BlockStateId(state)).name == (if *k == Kind::Water { "minecraft:water" } else { "minecraft:lava" }) && p[1] >= at[1] && (p[0] - at[0]).abs() + (p[2] - at[2]).abs() <= 9);
             let flips = if side.placed.contains_key(&at) || (before != UNSEEN && flows && !self.matter_flows(before) && ours()) {
                 side.hidden.insert(at)
             } else {
@@ -227,7 +238,7 @@ impl Game<'_> {
             if *kind != Kind::Slime {
                 tick.sources.push((*kind, *at));
             }
-            *age += u32::from(!self.pause);
+            *age = age.saturating_add(1);
         }
         redraw.extend(early.into_iter().filter(|p| !side.hidden.contains(p)));
         if !redraw.is_empty() {

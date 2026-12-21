@@ -41,7 +41,7 @@ fn in_use(c: vec3<i32>) -> bool {
     let d = (n + 3) / 4;
     let b = c / 4;
     let i = u32(b.x + d.x * (b.y + d.y * b.z));
-    return bitcast<u32>(blocks[i / 4u][i % 4u]) != 0u;
+    return (bitcast<u32>(blocks[i / 4u][i % 4u]) & 3u) != 0u;
 }
 // How far the ray at `p` runs before it leaves the block it is in.
 fn rest_of_block(p: vec3<f32>, inv: vec3<f32>) -> f32 {
@@ -104,14 +104,62 @@ fn surroundings(way: vec3<f32>) -> vec3<f32> {
     let sun = pow(near_sun, 1800.0) * 60.0 + pow(near_sun, 160.0) * 2.2 + pow(near_sun, 12.0) * 0.25;
     return mix(sky, vec3(1.35), cloud * 0.8) + sun;
 }
-// What a mirror at `from` shows: the sky, or the world where the ray goes down into it.
+// Build a camera basis from three points on one depth plane. All three
+// samples use the same pixel for depth, varying only the unprojected ray.
+struct Lens { front: vec3<f32>, right: vec3<f32>, up: vec3<f32> }
+fn lens(input: PipelineInput) -> Lens {
+    var q = input;
+    q.screen = vec2(0.0);
+    let center = pipeline_scene_position(q);
+    q.screen = vec2(1.0,0.0);
+    let right = pipeline_scene_position(q) - center;
+    q.screen = vec2(0.0,1.0);
+    let up = pipeline_scene_position(q) - center;
+    let depth = max(length(center - frame.eye), 0.0001);
+    return Lens((center - frame.eye) / depth, right * depth / max(dot(right,right),1e-8), up * depth / max(dot(up,up),1e-8));
+}
+// First visible world surface crossed by the secondary ray. A miss leaves
+// the sky or the original refraction lookup in charge. No edge clamping.
+fn scene_hit(input: PipelineInput, cam: Lens, p: vec3<f32>, ray: vec3<f32>, limit: f32) -> f32 {
+    var q = input;
+    var distance_on_ray = 0.085;
+    var previous = 0.0;
+    var end = 0.0;
+    for (var i = 0; i < 13; i++) {
+        if i >= 10 && end == 0.0 { break; }
+        let v = p + ray * distance_on_ray - frame.eye;
+        let depth = dot(cam.front, v);
+        if depth < 0.05 { return 0.0; }
+        q.screen = vec2(dot(cam.right,v),dot(cam.up,v)) / depth;
+        if any(abs(q.screen) > vec2(0.988)) { break; }
+        q.pixel = (vec2(0.5) + q.screen * vec2(0.5,-0.5)) * frame.viewport;
+        let gap = length(v) - pipeline_scene_distance(q);
+        if gap > 0.0 {
+            if gap > 0.21 + (distance_on_ray - previous) * 1.3 && end == 0.0 { break; }
+            end = distance_on_ray;
+        } else {
+            previous = distance_on_ray;
+        }
+        if end > 0.0 {
+            if end - previous < 0.036 { break; }
+            distance_on_ray = (previous + end) * 0.5;
+        } else {
+            if distance_on_ray >= limit { break; }
+            distance_on_ray = min(limit, distance_on_ray * 1.54 + 0.058);
+        }
+    }
+    return end;
+}
 fn mirrored(input: PipelineInput, start: vec3<f32>, way: vec3<f32>) -> vec3<f32> {
-    let low = smoothstep(0.06, -0.10, way.y);
+    if pipeline_scene_distance(input) < 1e5 && way.y < 0.86 {
+        let t = scene_hit(input, lens(input), start, way, 9.0);
+        if t > 0.0 { return pipeline_scene_toward(input, start, way, t); }
+    }
+    let low = 1.0 - smoothstep(-0.10, 0.06, way.y);
     if low <= 0.0 { return surroundings(way); }
     let world = pipeline_scene_toward(input, start, way, clamp(1.2 / max(-way.y, 0.15), 0.3, 6.0));
     return mix(surroundings(vec3(way.x, max(way.y, 0.0), way.z)), world, low);
 }
-// Schlick's reflectance of a surface between air and a refractive index.
 fn schlick(cosine: f32, index: f32) -> f32 {
     let f = pow((index - 1.0) / (index + 1.0), 2.0);
     return f + (1.0 - f) * pow(1.0 - clamp(cosine, 0.0, 1.0), 5.0);
@@ -208,6 +256,63 @@ fn rough(p: vec3<f32>, normal: vec3<f32>, scale: vec3<f32>, much: f32) -> vec3<f
     return normalize(normal - (slope - normal * dot(slope, normal)) * much);
 }
 
+// Per-tile overlap comes from the two density fields, even when the stream
+// moves. No readback to the CPU and no steam when the fluids are separate.
+fn contact_at(slot: u32) -> vec4<f32> {
+    let sums = vec4<f32>(bitcast<vec4<u32>>(blocks[1u + slot]) >> vec4(2u));
+    let center = info[0].xyz + (sums.xyz / max(sums.w, 1.0) + 0.5) * info[0].w;
+    return vec4(center, smoothstep(1.0, 28.0, sums.w));
+}
+
+// Integrate extinction through a rising, expanding plume. End the integral
+// at the first opaque surface. Density is advected in world space.
+fn steam(eye: vec3<f32>, ray: vec3<f32>, stop: f32, bits: u32) -> vec4<f32> {
+    var mask = bits;
+    var fog = vec4(0.0);
+    while mask != 0u {
+        let index = countTrailingZeros(mask);
+        mask &= mask - 1u;
+        let src = contact_at(index);
+        if src.w < 0.01 { continue; }
+        let scale = 0.65 + 0.35 * src.w;
+        let center = src.xyz + vec3(0.0, 1.25 * scale, 0.0);
+        let span = vec3(1.20, 1.65, 1.20) * scale;
+        let dir = ray / span;
+        let o = (eye - center) / span;
+        let mid = -dot(o, dir) / dot(dir, dir);
+        let closest = o + dir * mid;
+        let chord = 1.0 - dot(closest, closest);
+        if chord <= 0.0 { continue; }
+        let half_len = sqrt(chord / dot(dir, dir));
+        let start = max(0.0, mid - half_len);
+        let finish = min(stop, mid + half_len);
+        if finish <= start { continue; }
+        let stride = (finish - start) / 10.0;
+        for (var i = 0; i < 10; i++) {
+            let q = (eye + ray * (start + (f32(i)+0.5)*stride) - src.xyz) / scale;
+            let h = q.y;
+            let rise = frame.time * 1.34;
+            let drift = vec2(sin(h * 3.2 - rise), cos(h * 2.7 - rise * 0.88)) * (0.045 + h * 0.052);
+            let radial = length(q.xz - drift);
+            let width = 0.56 + h * 0.19;
+            if radial > width + 0.14 { continue; }
+            let field_pos = vec3(q.x - drift.x, h - rise, q.z - drift.y);
+            let billow = noise(field_pos * 2.15) * 0.72 + noise(field_pos * 5.1 + vec3(4.5, 0.4 * rise, 1.4)) * 0.28;
+            let envelope = smoothstep(-0.24, 0.17, h) * (1.0 - smoothstep(0.48, 2.78, h));
+            let density = (1.0 - smoothstep(0.18, 1.0, radial / width + (0.5 - billow) * 0.75))
+                        * envelope * (0.25 + 1.55 * billow);
+            let alpha = 1.0 - exp(-1.8 * density * stride * src.w);
+            let glow = exp(-max(h, 0.0)*2.7) * (1.0 - smoothstep(0.2,0.86,radial));
+            let scatter = mix(vec3(0.25,0.26,0.28),vec3(0.76,0.78,0.80),billow) + vec3(0.64,0.15,0.032)*glow;
+            fog += vec4(scatter,1.0) * ((1.0-fog.w)*alpha);
+        }
+    }
+    return fog;
+}
+fn mist(color: vec3<f32>, fog: vec4<f32>) -> vec4<f32> {
+    return vec4(color * (1.0 - fog.w) + fog.rgb, 1.0);
+}
+
 fn lava(p: vec3<f32>, ray: vec3<f32>, l: vec4<f32>) -> vec3<f32> {
     let fine = shape(p, 1.0);
     let broad = shape(p, 2.5);
@@ -223,9 +328,9 @@ fn lava(p: vec3<f32>, ray: vec3<f32>, l: vec4<f32>) -> vec3<f32> {
     let thread = noise(place * vec3(8.0, 0.9, 8.0) + vec3(5.0, frame.time * 0.9, 0.0));
     let steep = 1.0 - abs(broad.y) * 0.7;
     let fold = ((wave - 0.5) * 1.5 + (thread - 0.5) * 0.7) * steep;
-    let t = clamp(0.27 + fold + 0.30 * ridge + 0.50 * rim + 0.25 * (heat - 0.7) + 0.35 * fleck, 0.0, 1.0);
+    let t = clamp(0.32 + 0.14 * steep + 0.72 * fold + 0.22 * ridge + 0.45 * rim + 0.25 * (heat - 0.7) + 0.35 * fleck, 0.0, 1.0);
     let dark = vec3(0.30, 0.022, 0.004);
-    let orange = vec3(1.45, 0.20, 0.012);
+    let orange = vec3(1.35, 0.17, 0.004);
     let yellow = vec3(3.2, 1.45, 0.10);
     var glow = mix(mix(dark, orange, smoothstep(0.0, 0.5, t)), yellow, smoothstep(0.5, 1.0, t));
     // A little grain, and a thin skin that has begun to cool in soft patches.
@@ -234,9 +339,20 @@ fn lava(p: vec3<f32>, ray: vec3<f32>, l: vec4<f32>) -> vec3<f32> {
     let shade = 0.80 + 0.20 * max(dot(bumps, SUN), 0.0);
     glow *= shade * (0.86 + 0.30 * grain(slide * vec3(22.0, 15.0, 22.0)));
     let skin = smoothstep(0.50, 0.72, grain(slide * vec3(3.2, 1.5, 3.2))) * (1.0 - smoothstep(0.45, 0.85, t));
-    glow = mix(glow, vec3(0.20, 0.026, 0.008) * shade, skin * 0.55);
+    let cold = 1.0 - smoothstep(0.13, 0.65, heat);
+    let crust = clamp(skin * (0.36 + 0.49 * cold) + cold * 0.32, 0.0, 0.92);
+    glow = mix(glow, vec3(0.16, 0.039, 0.018) * shade, crust);
     let wet = pow(max(dot(reflect(ray, bumps), SUN), 0.0), 30.0) * 0.22;
-    return glow + wet;
+    // Glassy basalt wherever hot lava meets the pool. A thin orange seam
+    // separates the incandescent interior from newly quenched folds.
+    let around = cell_at(p);
+    let water = max(l.x, max(cell(around - vec3(0,1,0)).x,
+        max(max(cell(around + vec3(1,0,0)).x, cell(around - vec3(1,0,0)).x),
+            max(cell(around + vec3(0,0,1)).x, cell(around - vec3(0,0,1)).x))));
+    let quench = max(smoothstep(0.025,0.28,water), 1.0 - smoothstep(0.035,0.18,heat));
+    let basalt = vec3(0.012,0.011,0.018) * (0.63 + grain(place * 15.0)) + wet * 0.28;
+    let edge = 4.0 * quench * (1.0 - quench);
+    return mix(glow + wet, basalt, quench) + vec3(1.25,0.20,0.009) * edge;
 }
 
 // Light the lava throws on the opaque world round it.
@@ -284,22 +400,31 @@ fn pipeline_fragment(input: PipelineInput) -> vec4<f32> {
         }
         t += pace;
     }
+    let contact_bits = (bitcast<u32>(blocks[0].x) >> 2u) & 511u;
+    var fog = vec4(0.0);
+    if contact_bits != 0u {
+        let stop = min(select(far,hit,hit >= 0.0),select(far,drop.at,drop.kind != 0u));
+        fog = steam(eye,ray,stop,contact_bits);
+    }
     if drop.kind != 0u && (hit < 0.0 || drop.at < hit) {
         // A drop turns the view upside down and catches the sun.
         let back = pipeline_scene_toward(input, eye + ray * drop.at, refract(ray, drop.normal, 0.75), 2.0);
         let edge = 0.04 + 0.96 * pow(drop.off, 6.0);
         let sun = pow(max(dot(reflect(ray, drop.normal), SUN), 0.0), 60.0) * 3.0;
-        return vec4(mix(back * 0.92, surroundings(reflect(ray, drop.normal)), edge * 0.8) + sun, 1.0);
+        return mist(mix(back * 0.92, surroundings(reflect(ray, drop.normal)), edge * 0.8) + sun, fog);
     }
     if hit < 0.0 {
-        if wall >= leave { discard; }
+        if wall >= leave {
+            if fog.w < 0.002 { discard; }
+            return mist(pipeline_scene_toward(input, eye, ray, far), fog);
+        }
         // The ground: shade and coloured light under gel, bright lines under water, glow by lava.
         let ground = eye + ray * (wall - 0.02);
         let light = spill(ground);
         let sun = sunlight(ground);
-        if light < 0.004 && all(sun > vec3(0.985)) { discard; }
+        if fog.w < 0.002 && light < 0.004 && all(sun > vec3(0.985)) { discard; }
         let world = pipeline_scene_toward(input, ground, ray, 0.02);
-        return vec4(world * mix(vec3(1.0), sun, 0.62) * (1.0 - light * 0.6) + vec3(1.5, 0.26, 0.03) * light * 0.6, 1.0);
+        return mist(world * mix(vec3(1.0), sun, 0.62) * (1.0 - light * 0.6) + vec3(1.5, 0.26, 0.03) * light * 0.6, fog);
     }
     var lo = max(hit - pace, near);
     var hi = hit;
@@ -309,7 +434,7 @@ fn pipeline_fragment(input: PipelineInput) -> vec4<f32> {
     }
     let p = eye + ray * hi;
     let l = liquid(p);
-    if l.y >= max(l.x, l.z) { return vec4(lava(p, ray, l), 1.0); }
+    if l.y >= max(l.x, l.z) { return mist(lava(p, ray, l), fog); }
 
     // What the ray crosses before it leaves the liquid or meets the terrain.
     var depth = 0.0;
@@ -318,7 +443,7 @@ fn pipeline_fragment(input: PipelineInput) -> vec4<f32> {
     for (var s = hi + stride * 0.5; s < min(far, hi + stride * 48.0); s += stride) {
         let q = liquid(eye + ray * s);
         depth += min(q.x + q.z, 1.0) * stride;
-        white += min(q.w, 1.0) * stride;
+        white += min(q.w, 1.0) * stride * smoothstep(0.0, 0.35, q.x - max(q.y, q.z));
     }
     let goo = l.z > l.x;
     let place = p - low + info[2].xyz;
@@ -330,6 +455,29 @@ fn pipeline_fragment(input: PipelineInput) -> vec4<f32> {
         normal = rough(place + vec3(frame.time * 0.22, 0.0, frame.time * 0.15), normal, vec3(2.6), 0.55);
         normal = normalize(normal + r * (0.10 + 0.16 * min(l.w, 1.0)));
     }
+    var ring_foam = 0.0;
+    var firelight = vec3(0.0);
+    if !goo && contact_bits != 0u {
+        var bits = contact_bits;
+        while bits != 0u {
+            let src = contact_at(countTrailingZeros(bits));
+            bits &= bits - 1u;
+            let delta = p.xz - src.xz;
+            let radius = max(length(delta), 0.001);
+            let strength = src.w * exp(-radius * 0.65) * (1.0-smoothstep(0.32,1.12,abs(p.y-src.y)));
+            if strength < 0.01 { continue; }
+            let phi = radius * 11.2 - frame.time * 10.5 + noise(place * 2.0) * 1.5;
+            let curl = sin(phi) + 0.42 * sin(1.71 * phi + radius);
+            let d = delta / radius;
+            normal = normalize(normal + vec3(d.x,0.0,d.y) * (0.24 * curl * strength));
+            let grains = noise(place * 76.0 + vec3(0.0,frame.time,0.0));
+            ring_foam += (0.12 + 0.78 * smoothstep(0.56,1.0,cos(phi))) * strength * smoothstep(0.28,0.72,grains);
+            let reflection = reflect(ray,normal);
+            let center = src.xyz + vec3(0.0,1.25,0.0) - p;
+            let align = max(0.0,dot(reflection,normalize(center + vec3(0.0,0.001,0.0))));
+            firelight += vec3(1.3,0.18,0.008) * strength * (0.12 + 1.8 * pow(align, 17.0));
+        }
+    }
     let shine = reflect(ray, normal);
     let facing = clamp(dot(-ray, normal), 0.0, 1.0);
     if goo {
@@ -337,14 +485,18 @@ fn pipeline_fragment(input: PipelineInput) -> vec4<f32> {
         let smooth_coat = rough(place, normalize(shape(p, 1.8).xyz + vec3(0.0, 1e-4, 0.0)), vec3(5.0), 0.16);
         let coat = mirrored(input, p, reflect(ray, smooth_coat));
         let gloss = clamp(schlick(dot(-ray, smooth_coat), 1.6) * 1.25, 0.0, 1.0);
-        return vec4(mix(gel(input, p, ray, rough(place, normal, vec3(3.0), 0.22), max(far - hi, 0.05)), coat, gloss), 1.0);
+        return mist(mix(gel(input, p, ray, rough(place, normal, vec3(3.0), 0.22), max(far - hi, 0.05)), coat, gloss), fog);
     }
     let fresnel = schlick(facing, WATER);
     let mirror = mirrored(input, p, shine);
-    let glint = 0.0;
+    let glint = firelight;
     // Bent by the surface, the ray meets the bottom somewhere else.
     let inward = refract(ray, normal, 1.0 / WATER);
-    let reach = clamp(select(depth, wall - hi, wall < leave), 0.05, 8.0);
+    var reach = clamp(select(depth, wall - hi, wall < leave), 0.05, 8.0);
+    if wall < 1e5 && reach > 0.17 {
+        let across = scene_hit(input,lens(input),p,inward,min(reach*1.75+0.4,9.0));
+        if across > 0.0 { reach = across; }
+    }
     let floor_at = p + inward * reach;
     let behind = pipeline_scene_toward(input, p, inward, reach) * mix(vec3(1.0), sunlight(floor_at), 0.75);
     // Bubbles in the water, nearest first: small white balls, lit from above.
@@ -361,13 +513,15 @@ fn pipeline_fragment(input: PipelineInput) -> vec4<f32> {
         if b.kind < 2u || b.at < hi - info[0].w || b.at > far { continue; }
         // Fainter with depth, until the cloud has them.
         let under = max(b.at - hi, 0.0);
-        let cover = smoothstep(1.0, 0.70, b.off) * 0.85 * exp(-under * 1.6);
+        let cover = (1.0 - smoothstep(0.76, 1.0, b.off)) * (0.24 + 0.63 * smoothstep(0.25, 0.8, b.off)) * exp(-under * 1.6);
         let dim = exp(-under * WATER_DARKENS);
-        let lit = 0.58 + 0.30 * max(dot(b.normal, SUN), 0.0) + 0.12 * b.normal.y;
+        let lit = 0.52 + 0.28 * max(dot(b.normal, SUN), 0.0) + 0.58 * pow(max(dot(reflect(ray, b.normal), SUN), 0.0), 12.0);
         bubbles += clear * cover * dim * vec3(0.93, 0.96, 0.98) * lit;
         clear *= 1.0 - cover;
     }
-    let through = behind * exp(-depth * WATER_DARKENS);
+    // Limit absorption to the optical path before the refracted hit.
+    let path_length = min(depth / max(0.65,dot(inward,ray)),reach);
+    let through = behind * exp(-path_length * WATER_DARKENS);
     // Bubbles too fine to see scatter light back: a pale cloud where the water is beaten.
     let cloud = 1.0 - exp(-white * 0.28);
     let haze = vec3(0.008, 0.050, 0.062) * (1.0 - exp(-depth * 0.9));
@@ -381,5 +535,6 @@ fn pipeline_fragment(input: PipelineInput) -> vec4<f32> {
         foam = smoothstep(0.92 - patches, 1.45 - patches, speck + 0.18) * 0.82;
     }
     let water = mix(mix(through + haze, vec3(0.34, 0.50, 0.54), cloud * 0.45) * clear + bubbles, mirror, clamp(0.03 + fresnel * 1.25, 0.0, 1.0)) + glint;
-    return vec4(mix(water, vec3(0.86, 0.90, 0.94) * (0.62 + 0.38 * max(dot(normal, SUN), 0.0)), foam), 1.0);
+    foam = min(0.88, foam + ring_foam);
+    return mist(mix(water, vec3(0.86, 0.90, 0.94) * (0.62 + 0.38 * max(dot(normal, SUN), 0.0)), foam), fog);
 }

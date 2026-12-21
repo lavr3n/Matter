@@ -25,8 +25,7 @@ impl Game {
         let dir = exe.parent().unwrap_or(Path::new("."));
         let existing = |p: &Path| {
             let res = p.join("horizon/.local/horizon-client/26.4.1");
-            res.join("horizon-resources.json").is_file()
-                && res.join("assets/minecraft/textures/gui/title/minecraft.png").is_file()
+            crate::bundle::prepared(&res)
         };
         let lab = if existing(dir) {
             dir.to_owned()
@@ -66,7 +65,7 @@ impl Game {
         if self.newest().is_none() {
             return Some(crate::locale::pick("Could not extract the game client", "Не удалось распаковать клиент"));
         }
-        (!self.resources().join("horizon-resources.json").is_file()).then_some(crate::locale::pick("Missing Minecraft 26.4.1 resources", "Нет ресурсов Minecraft 26.4.1"))
+        (!crate::bundle::prepared(&self.resources())).then_some(crate::locale::pick("Missing Minecraft 26.4.1 resources", "Нет ресурсов Minecraft 26.4.1"))
     }
     pub fn running(&mut self) -> bool {
         let Some(child) = &mut self.child else { return false };
@@ -103,6 +102,7 @@ impl Game {
         command
             .current_dir(self.home())
             .env("HORIZON_HOME", self.home())
+            .env("HORIZON_MATTER_DIR", crate::bundle::shaders(&self.lab))
             .env("XDG_DATA_HOME", play.join("data"))
             .env("XDG_CONFIG_HOME", play.join("config"))
             .env("HORIZON_LAUNCHER_NO_SELF_UPDATE", "1")
